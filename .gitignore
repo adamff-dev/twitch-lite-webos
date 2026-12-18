@@ -6,3 +6,4 @@ out/
 *.local.js
 .DS_Store
 Thumbs.db
+run_*.log
