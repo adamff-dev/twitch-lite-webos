@@ -97,6 +97,7 @@ function net(o = {}) {
         return res({ data: { video: { broadcastType: 'archive', createdAt: '2026-10-31T10:00:00Z',
           seekPreviewsURL: 'https://video-weaver.example/v1/playlist/ABC/storyboards/xyz.storyboard', owner: { login: 'chan1' } } } });
       }
+      if (q.includes('searchCategories')) return res({ data: { searchCategories: { edges: [{ node: { name: 'Foo Game', displayName: 'Foo Game', boxArtURL: 'http://box/fg', viewersCount: 900 } }] } } });
       if (q.includes('searchFor')) return res({ data: { searchFor: { channels: { edges: [
         { item: { login: 'foo', displayName: 'Foo', profileImageURL: 'http://p/foo', stream: null } },
         { item: { login: 'bar', displayName: 'Bar', profileImageURL: 'http://p/bar', stream: { viewersCount: 5 } } },
@@ -383,6 +384,109 @@ function boot(o = {}) {
   assert.equal(loaded(master), master, 'la lista maestra no se toca');
   ok('bloqueo de anuncios: el filtro quita segmentos del anunciante y respeta listas sin ellos');
 
+  // baja latencia: la precarga de Twitch pasa a segmentos normales (solo tras un segmento de la emisión) y se quita EXT-X-START
+  const LL = '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-START:TIME-OFFSET=0.000\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:1.500,live\nl2.ts\n' +
+    '#EXT-X-TWITCH-PREFETCH:p1.ts\n#EXT-X-TWITCH-PREFETCH:p2.ts\n';
+  assert.equal(A.lowLatency(LL), '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:1.500,live\nl2.ts\n' +
+    '#EXTINF:1.500,live\np1.ts\n#EXT-X-TWITCH-PREFETCH:p2.ts\n', 'solo la primera precarga (las siguientes pueden ser ya del anuncio), con la duración del último');
+  const adTail = '#EXTM3U\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:2.000,Amazon|1\na1.ts\n#EXT-X-TWITCH-PREFETCH:pa.ts\n';
+  assert.equal(A.lowLatency(adTail), adTail, 'durante un anuncio la precarga (del anuncio) no se toca');
+  assert.equal(loaded(LL), A.lowLatency(LL), 'el cargador entrega la lista ya con la precarga');
+  assert.equal(loaded(master), master, 'la maestra sigue sin tocarse');
+  assert.ok(m.w.Ads.parse(A.lowLatency(LL)).edge === 0, 'sin fechas no hay borde (ads.js sigue igual)');
+  const LLD = '#EXTM3U\n#EXT-X-PROGRAM-DATE-TIME:2026-11-16T12:00:00.000Z\n#EXTINF:2.000,live\nl1.ts\n#EXT-X-TWITCH-PREFETCH:p1.ts\n';
+  assert.equal(m.w.Ads.parse(A.lowLatency(LLD)).edge, Date.parse('2026-11-16T12:00:04.000Z'), 'ads.js cuenta la precarga en el borde, como hls.js');
+  ok('baja latencia: la primera precarga de Twitch se reproduce como segmento y se ignora EXT-X-START');
+
+  // duración del segmento (para el objetivo de latencia): la del último #EXTINF, avisada ANTES de entregar la lista a hls.js
+  assert.equal(A.segDuration('#EXTM3U\n#EXTINF:2.000,live\na.ts\n#EXTINF:4.000,live\nb.ts\n'), 4, 'el último segmento manda');
+  assert.equal(A.segDuration('#EXTM3U\n#EXT-X-TARGETDURATION:5\n'), 0, 'sin segmentos: 0');
+  assert.equal(A.segDuration(''), 0);
+  {
+    const seen = [];
+    const SD = A.makeAdblockLoaders(FH, { onSegDur: (d) => seen.push('dur:' + d) }).pLoader;
+    const run = (body) => new SD({}).load({ body }, {}, { onSuccess: () => seen.push('ok') });
+    run('#EXTM3U\n#EXTINF:2.000,live\na.ts\n#EXTINF:2.000,live\nb.ts\n');
+    run('#EXTM3U\n#EXTINF:4.000,live\na.ts\n#EXTINF:4.000,live\nb.ts\n');
+    assert.deepEqual(seen, ['dur:2', 'ok', 'dur:4', 'ok'], 'onSegDur se llama con 2 / 4 según la lista y antes de onSuccess');
+    seen.length = 0;
+    run('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n');
+    run('#EXTM3U\n#EXT-X-TARGETDURATION:5\n');
+    assert.deepEqual(seen, ['ok', 'ok'], 'la lista maestra y una lista sin segmentos no avisan');
+    const SD2 = A.makeAdblockLoaders(FH, { onSegDur: () => { throw new Error('x'); } }).pLoader;
+    let delivered = false; new SD2({}).load({ body: '#EXTM3U\n#EXTINF:2.000,live\na.ts\n' }, {}, { onSuccess: () => { delivered = true; } });
+    assert.equal(delivered, true, 'un fallo del aviso no impide entregar la lista');
+    let plain = false; new PL({}).load({ body: '#EXTM3U\n#EXTINF:2.000,live\na.ts\n' }, {}, { onSuccess: () => { plain = true; } });
+    assert.equal(plain, true, 'sin onSegDur funciona igual');
+  }
+  ok('baja latencia: el cargador avisa de la duración del último segmento antes de entregar la lista');
+
+  // la precarga promovida se reconoce por su URL y el ABR de hls.js no se fía de su descarga (llega al ritmo de emisión)
+  assert.equal(A.isPromoted('p1.ts'), true, 'la promovida por lowLatency');
+  assert.equal(A.isPromoted('p2.ts'), false, 'la segunda precarga no se promueve');
+  assert.equal(A.isPromoted('l1.ts'), false);
+  assert.equal(A.isPromoted(''), false);
+  assert.equal(A.isPromoted(undefined), false);
+  {
+    const calls = { frag: 0, abandon: 0 };
+    const AbrBase = function (hls) { this.hls = hls; };
+    AbrBase.prototype._abandonRulesCheck = function () { calls.abandon++; };
+    AbrBase.prototype.onFragBuffered = function () { calls.frag++; };
+    const AH = { DefaultConfig: { loader: FH.DefaultConfig.loader, abrController: AbrBase } };
+    const AL = A.makeAdblockLoaders(AH);
+    assert.equal(typeof AL.abrController, 'function');
+    assert.equal(A.makeAdblockLoaders(FH).abrController, undefined, 'sin clase base de ABR no se devuelve');
+    const abr = new AL.abrController({ id: 'h' });
+    assert.ok(abr instanceof AbrBase && abr.hls.id === 'h', 'subclase que llama al constructor base');
+    const buffered = (frag, ms) => { calls.frag = 0; abr.onFragBuffered({ frag, stats: { tfirst: 100, tload: 100 + ms } }); return calls.frag; };
+    assert.equal(buffered({ relurl: 'p1.ts', url: 'https://x/p1.ts', duration: 2 }, 2400), 0, 'promovido a ritmo de emisión: no muestrea');
+    assert.equal(buffered({ relurl: 'q.ts', url: 'p1.ts', duration: 2 }, 100), 0, 'también se reconoce por la URL absoluta');
+    assert.equal(buffered({ relurl: 'p1.ts', duration: 2 }, 2401), 1, 'promovido pero más lento que 1,2 × duración: la red es el cuello, muestrea');
+    assert.equal(buffered({ relurl: 'p1.ts', duration: 2, bitrateTest: true }, 100), 1, 'bitrateTest siempre muestrea');
+    assert.equal(buffered({ relurl: 'l1.ts', url: 'https://x/l1.ts', duration: 2 }, 100), 1, 'no promovido: base');
+    abr.fragCurrent = { relurl: 'p1.ts' };
+    calls.abandon = 0; abr._abandonRulesCheck();
+    assert.equal(calls.abandon, 0, 'con la promovida en curso no hay aborto de emergencia');
+    abr.fragCurrent = { relurl: 'l1.ts' };
+    abr._abandonRulesCheck();
+    assert.equal(calls.abandon, 1, 'con un fragmento normal manda la base');
+    abr.fragCurrent = null;
+    abr._abandonRulesCheck();
+    assert.equal(calls.abandon, 2, 'sin fragmento en curso manda la base');
+
+    // estimación inicial: se guarda tras una muestra real (no con la promovida a ritmo) y alimenta abrEwmaDefaultEstimate
+    const LS = m.w.localStorage;
+    LS.removeItem('llbw');
+    assert.equal(A.startEstimate(), 5e6, 'sin nada guardado: 5 Mbps');
+    LS.setItem('llbw', '42000000'); assert.equal(A.startEstimate(), 42e6, 'valor guardado válido');
+    LS.setItem('llbw', '900000'); assert.equal(A.startEstimate(), 1e6, 'por debajo del mínimo se acota');
+    LS.setItem('llbw', '900000000'); assert.equal(A.startEstimate(), 5e7, 'por encima del máximo se acota');
+    LS.setItem('llbw', 'basura'); assert.equal(A.startEstimate(), 5e6, 'basura: 5 Mbps');
+    LS.setItem('llbw', '-3'); assert.equal(A.startEstimate(), 5e6, 'negativo: 5 Mbps');
+    LS.removeItem('llbw');
+    const mk = () => { const a = new AL.abrController({}); a._bwEstimator = { canEstimate: () => true, getEstimate: () => 12345678.6 }; return a; };
+    const a1 = mk();
+    a1.onFragBuffered({ frag: { relurl: 'p1.ts', duration: 2 }, stats: { tfirst: 100, tload: 2500 } });
+    assert.equal(LS.getItem('llbw'), null, 'un promovido a ritmo de emisión no guarda nada');
+    a1.onFragBuffered({ frag: { relurl: 'l1.ts', duration: 2 }, stats: { tfirst: 100, tload: 200 } });
+    assert.equal(LS.getItem('llbw'), '12345679', 'tras una muestra real se guarda la estimación (entero)');
+    LS.removeItem('llbw');
+    a1.onFragBuffered({ frag: { relurl: 'l1.ts', duration: 2 }, stats: { tfirst: 100, tload: 200 } });
+    assert.equal(LS.getItem('llbw'), null, 'no se escribe más de una vez cada 10 s');
+    a1._bwSavedAt -= 10001;
+    a1.onFragBuffered({ frag: { relurl: 'l1.ts', duration: 2 }, stats: { tfirst: 100, tload: 200 } });
+    assert.equal(LS.getItem('llbw'), '12345679', 'pasados 10 s se vuelve a guardar');
+    LS.removeItem('llbw');
+    const a2 = mk(); a2._bwEstimator.canEstimate = () => false;
+    a2.onFragBuffered({ frag: { relurl: 'l1.ts', duration: 2 }, stats: { tfirst: 100, tload: 200 } });
+    assert.equal(LS.getItem('llbw'), null, 'sin canEstimate no se guarda');
+    const a3 = new AL.abrController({});
+    a3.onFragBuffered({ frag: { relurl: 'l1.ts', duration: 2 }, stats: { tfirst: 100, tload: 200 } });
+    assert.equal(LS.getItem('llbw'), null, 'sin estimador no falla ni guarda');
+    LS.removeItem('llbw');
+  }
+  ok('baja latencia: el ABR ignora la muestra y no aborta la precarga promovida (a ritmo de emisión)');
+
   // lista solo de anuncios (mid-roll): se sustituye por la del respaldo; si el respaldo falla se deja pasar el anuncio y se avisa
   assert.equal(A.onlyAds(allAds), true);
   assert.equal(A.onlyAds(AD), false, 'con segmentos de la emisión no es solo anuncio');
@@ -422,6 +526,27 @@ function boot(o = {}) {
   assert.equal(got, undefined, 'espera al respaldo antes de entregar la lista');
   late(BK);
   assert.equal(got, BK);
+  // un fallo puntual del respaldo no deja pasar el anuncio: se repite la última lista limpia (hasta 15 s) y se reintenta en la siguiente petición
+  {
+    const calls = { leak: 0 }; let mode = 'ok';
+    const PB = A.makeAdblockLoaders(FH, { backup: (done) => done(mode === 'ok' ? BK : ''), onLeak: () => { calls.leak++; } }).pLoader;
+    const get = (body) => { let r; new PB({}).load({ body, url: 'u1' }, {}, { onSuccess: (x) => { r = x.data; } }); return r; };
+    const realNow = m.w.Date.now; let now = 1e12; m.w.Date.now = () => now;
+    try {
+      assert.equal(get(allAds), BK, 'con el respaldo bien se sirve su lista');
+      mode = 'fail'; now += 3000;
+      assert.equal(get(allAds), BK, 'el respaldo falla: se repite la última lista limpia, no el anuncio');
+      assert.equal(calls.leak, 0, 'sin fuga');
+      now += 10000;                                   // 13 s desde la última lista limpia real: aún vale
+      assert.equal(get(allAds), BK);
+      assert.equal(calls.leak, 0);
+      now += 3000;                                    // 16 s: la repetida no renueva la caducidad
+      assert.equal(get(allAds), allAds, 'pasado el plazo se deja pasar el anuncio');
+      assert.equal(calls.leak, 1, 'y se avisa de la fuga');
+      mode = 'ok'; now += 1000;
+      assert.equal(get(allAds), BK, 'el respaldo vuelve a funcionar');
+    } finally { m.w.Date.now = realNow; }
+  }
   ok('bloqueo de anuncios: mid-roll sustituido por la lista de respaldo, con salida segura si falla');
 
   // directo con el ajuste activo: se reproduce por hls.js; apagarlo en caliente vuelve al reproductor nativo
@@ -429,7 +554,7 @@ function boot(o = {}) {
     on(e, f) { this.handlers[e] = f; }, attachMedia() { this.attached = true; },
     loadSource(x) { this.loaded = x; }, destroy() { this.destroyed = true; } };
   function LiveHls(config) { li.config = config; return li; }
-  LiveHls.DefaultConfig = FakeHls.DefaultConfig; LiveHls.isSupported = () => true;
+  LiveHls.DefaultConfig = { loader: FakeHls.DefaultConfig.loader, abrController: function () {} }; LiveHls.isSupported = () => true;
   LiveHls.Events = FakeHls.Events; LiveHls.ErrorTypes = FakeHls.ErrorTypes;
   const lv = boot({ ls: { settings: JSON.stringify({ adblock: 'on', usher: 'html5' }) }, beforeScripts: (win) => { win.Hls = LiveHls; } });
   lv.w.Player.open({ type: 'stream', login: 'foo', name: 'Foo', title: 'Directo' }, () => {});
@@ -437,6 +562,8 @@ function boot(o = {}) {
   assert.ok(li.attached);
   assert.match(li.loaded, /usher\.ttvnw\.net\/api\/channel\/hls\/foo\.m3u8\?player=html5&/, 'usa el tipo de reproductor elegido');
   assert.equal(typeof li.config.pLoader, 'function');
+  assert.equal(typeof li.config.abrController, 'function', 'el ABR sin la precarga promovida llega a hls.js');
+  assert.equal(li.config.abrEwmaDefaultEstimate, 5e6, 'el arranque parte de la estimación guardada o 5 Mbps, no de 500 kbps');
   assert.equal(lv.$('v').getAttribute('src'), null, 'el flujo va por MSE, no por src');
 
   // el token y la lista maestra del respaldo se piden con antelación, en cuanto el directo arranca por hls.js
@@ -448,6 +575,133 @@ function boot(o = {}) {
   await sleep(50);
   assert.equal(bkCalls(), 1, 'con el respaldo reciente no se vuelve a pedir');
   ok('directo con hls.js: el respaldo de anuncios se precarga una sola vez');
+
+  // baja latencia: objetivo en segundos (no 3 × TARGETDURATION) según la duración del segmento, y recuperación de la deriva saltando dentro del búfer
+  assert.equal(li.config.liveSyncDuration, 4, 'sin lista aún (o con segmentos de 2 s) arranca a 4 s del final de la lista');
+  assert.ok(li.config.liveMaxLatencyDuration > li.config.liveSyncDuration, 'hls.js exige max > sync');
+  assert.equal(li.config.liveSyncDurationCount, undefined, 'sin mezclar Count y Duration (hls.js lo rechaza)');
+  // una lista de medios pasa por el cargador de adblock.js (el cargador base de la instancia falsa se sustituye un momento)
+  const feedSeg = (dur) => {
+    const P = FakeHls.DefaultConfig.loader.prototype, old = P.load;
+    P.load = function (ctx, cfg, cb) { cb.onSuccess({ data: ctx.body }, {}, ctx, null); };
+    try { new li.config.pLoader({}).load({ body: '#EXTM3U\n#EXTINF:' + dur + ',live\nz.ts\n' }, {}, { onSuccess() {} }); } finally { P.load = old; }
+  };
+  {
+    const cv = lv.$('v');
+    let now = 1e6, bufEnd = 120;
+    const realNow = lv.w.Date.now;
+    lv.w.Date.now = () => now;
+    Object.defineProperty(cv, 'buffered', { get: () => ({ length: 1, start: () => 0, end: () => bufEnd }), configurable: true });
+    cv.__p = false; cv.__t = 100; cv.__seeks = 0;
+    const tick = (ms) => { now += ms; cv.dispatchEvent(new lv.w.Event('timeupdate')); };
+    tick(0); tick(2000);
+    assert.equal(cv.__seeks, 0, 'con 20 s por delante durante menos de 3 s no salta');
+    tick(1500);
+    assert.equal(cv.currentTime, 116, 'tras 3 s salta dentro del búfer y deja 4 s por delante (el objetivo)');
+    cv.__t = 100; tick(0); tick(4000);
+    assert.equal(cv.__seeks, 1, 'como mucho un salto cada 30 s');
+    tick(30000);
+    assert.equal(cv.__seeks, 2, 'pasado el margen vuelve a recuperar');
+    // 5 s por delante sostenidos (sobre el objetivo, bajo objetivo + LIVE_DRIFT): no se toca; el microcorte de cada salto no compensa
+    cv.__t = 115; tick(0); tick(5000); tick(30000);
+    assert.equal(cv.__seeks, 2, 'con 5 s por delante durante 35 s (≤ 8) no se toca');
+    cv.__t = 113; tick(0); tick(5000); tick(30000);
+    assert.equal(cv.__seeks, 2, 'con 7 s por delante (objetivo 4 + 4 = 8) no salta');
+    cv.__t = 111; tick(0); tick(3500);
+    assert.equal(cv.__seeks, 3, 'con 9 s por delante (> 8) sí salta');
+    assert.equal(cv.currentTime, 116, 'y deja 4 s por delante');
+    cv.__t = 111; tick(0); tick(4000);
+    assert.equal(cv.__seeks, 3, 'con 9 s por delante, dentro del margen de 30 s no vuelve a saltar');
+    cv.__p = true; cv.__t = 100; tick(0); tick(35000);
+    assert.equal(cv.__seeks, 3, 'en pausa no salta');
+
+    // un salto (seeking) o un atasco (waiting) reinician la cuenta de los 3 s
+    const reset = () => { cv.dispatchEvent(new lv.w.Event('seeking')); cv.__p = false; cv.__t = 100; };
+    now += 40000; reset(); cv.__seeks = 0; bufEnd = 120;
+    tick(0); tick(2000);
+    cv.dispatchEvent(new lv.w.Event('waiting'));
+    cv.dispatchEvent(new lv.w.Event('playing'));   // el waiting arma el vigilante de atascos: se desarma para no filtrarlo a las pruebas siguientes
+    tick(2000);
+    assert.equal(cv.__seeks, 0, 'un waiting reinicia la cuenta: sin él, 4 s seguidos ya habrían saltado');
+    tick(3000);
+    assert.equal(cv.__seeks, 1, 'y 3 s seguidos después sí saltan');
+
+    // el objetivo sigue la duración del segmento que ve hls.js (la lista pasa por el cargador de listas de adblock.js)
+    feedSeg('2.000');
+    assert.equal(li.config.liveSyncDuration, 4, 'segmentos de 2 s: objetivo de 4 s');
+    feedSeg('4.000');
+    assert.equal(li.config.liveSyncDuration, 6, 'segmentos de 4 s: objetivo de 6 s, y se actualiza en la instancia de hls.js');
+    now += 40000; reset(); cv.__seeks = 0; bufEnd = 109;
+    tick(0); tick(5000); tick(30000);
+    assert.equal(cv.__seeks, 0, 'con objetivo 6, 9 s por delante (6 + 4 = 10) no salta');
+    bufEnd = 111; reset(); now += 40000;
+    tick(0); tick(3500);
+    assert.equal(cv.__seeks, 1, 'con objetivo 6, 11 s por delante (> 10) sí salta');
+    assert.equal(cv.currentTime, 105, 'catchUp deja el objetivo actual (6 s) por delante');
+    now += 40000; reset(); cv.__seeks = 0; bufEnd = 120;
+    tick(0); tick(3500);
+    assert.equal(cv.currentTime, 114, 'catchUp deja el objetivo actual (6 s) por delante');
+    feedSeg('20.000');
+    assert.equal(li.config.liveSyncDuration, 10, 'tope de 10 s (por debajo de liveMaxLatencyDuration)');
+    assert.ok(li.config.liveSyncDuration < li.config.liveMaxLatencyDuration);
+    bufEnd = 113; now += 40000; reset(); cv.__seeks = 0;
+    tick(0); tick(3500);
+    assert.equal(cv.__seeks, 0, 'con objetivo de 10 s, 13 s por delante (10 + 4 = 14) no salta');
+    feedSeg('0.500');
+    assert.equal(li.config.liveSyncDuration, 4, 'suelo de 4 s');
+
+    // objetivo adaptativo: un atasco por falta de datos lo sube 1 s (como mucho uno cada 10 s), sin atascos durante 60 s lo baja 0,5 s
+    // (nunca por debajo del valor base) y se recuerda; un waiting tras un salto propio o en pausa no cuenta
+    feedSeg('2.000'); now = 2e12; reset(); now += 3000;
+    const stall = () => { cv.dispatchEvent(new lv.w.Event('waiting')); cv.dispatchEvent(new lv.w.Event('playing')); };
+    cv.__p = true; stall();
+    assert.equal(li.config.liveSyncDuration, 4, 'en pausa un waiting no cuenta');
+    cv.__p = false; cv.dispatchEvent(new lv.w.Event('seeked')); now += 500; stall();
+    assert.equal(li.config.liveSyncDuration, 4, 'un waiting justo tras un salto propio no cuenta');
+    now += 2000; stall();
+    assert.equal(li.config.liveSyncDuration, 5, 'un atasco sube el objetivo 1 s');
+    assert.equal(lv.w.localStorage.getItem('llx'), '1', 'y se recuerda para la próxima sesión');
+    now += 2000; stall(); stall();
+    assert.equal(li.config.liveSyncDuration, 5, 'el mismo bache (varios waiting seguidos) se cuenta una vez');
+    for (let n = 0; n < 5; n++) { now += 10500; stall(); }
+    assert.equal(li.config.liveSyncDuration, 8, 'tope de +4 s');
+    tick(30000);
+    assert.equal(li.config.liveSyncDuration, 8, 'antes de 60 s sin atascos no baja');
+    tick(31000);
+    assert.equal(li.config.liveSyncDuration, 7.5, 'tras 60 s sin atascos baja 0,5 s');
+    for (let n = 0; n < 12; n++) tick(60000);
+    assert.equal(li.config.liveSyncDuration, 4, 'y se queda en el valor base');
+    lv.w.localStorage.removeItem('llx');
+    delete cv.buffered; lv.w.Date.now = realNow;
+  }
+  ok('directo con hls.js: baja latencia (objetivo max(4, segmento + 2) s del borde) y recuperación de la deriva saltando dentro del búfer');
+
+  // reanudar tras una pausa con hls.js: el final de seekable incluye la precarga (sin datos aún), así que se salta liveSync() s antes
+  {
+    const cv = lv.$('v');
+    let now = 2e6;
+    const realNow = lv.w.Date.now;
+    lv.w.Date.now = () => now;
+    cv.setAttribute('src', 'blob:pausa');
+    cv.__p = false; cv.__live = 500; cv.__t = 480; cv.__seeks = 0;
+    cv.dispatchEvent(new lv.w.Event('pause'));
+    now += 5000; cv.__live = 530;
+    cv.dispatchEvent(new lv.w.Event('play'));
+    assert.equal(cv.__t, 526, 'con hls.js reanudar salta 4 s (el objetivo) antes del final de seekable');
+    assert.equal(cv.__seeks, 1);
+    feedSeg('4.000');   // canal con segmentos de 4 s: objetivo de 6 s
+    cv.dispatchEvent(new lv.w.Event('pause'));
+    now += 5000; cv.__live = 540; cv.__t = 500; cv.__seeks = 0;
+    cv.dispatchEvent(new lv.w.Event('play'));
+    assert.equal(cv.__t, 534, 'con segmentos de 4 s el objetivo es 6 s antes del final de seekable');
+    feedSeg('2.000');
+    cv.dispatchEvent(new lv.w.Event('pause'));
+    now += 5000; cv.__live = 560; cv.__t = 559; cv.__seeks = 0;
+    cv.dispatchEvent(new lv.w.Event('play'));
+    assert.equal(cv.__t, 559, 'si ya está por delante de ese punto no retrocede');
+    cv.removeAttribute('src'); delete cv.__live; lv.w.Date.now = realNow;
+  }
+  ok('directo con hls.js: reanudar tras una pausa salta liveSync() s antes del final de seekable (la precarga no tiene datos)');
 
   // atasco con hls.js (p. ej. al pasar de un anuncio a la lista de respaldo): se recarga el flujo sin saltar al borde
   const lvv = lv.$('v');
@@ -474,9 +728,10 @@ function boot(o = {}) {
   ok('directo: el bloqueo de anuncios usa hls.js, respeta el tipo de reproductor y se apaga en caliente');
 
   const s = J(await w.Api.search('fo o'));
-  assert.deepEqual(s.items.map((i) => [i.login, i.live, i.type]), [['bar', true, 'channel'], ['foo', false, 'channel']]);
+  assert.deepEqual(s.items.map((i) => [i.login, i.live, i.type]), [['bar', true, 'channel'], [undefined, undefined, 'game'], ['foo', false, 'channel']]);
   assert.equal(s.items[0].viewers, 5);
-  ok('búsqueda: canales, sin duplicados, en directo primero');
+  assert.deepEqual([s.items[1].key, s.items[1].name, s.items[1].viewers], ['Foo Game', 'Foo Game', 900], 'las categorías traen clave, nombre y espectadores');
+  ok('búsqueda: canales y categorías, sin duplicados, en directo primero');
 
   let cv = J(await w.Api.channelVideos('chan1', null));
   assert.deepEqual(cv.items.map((i) => i.type), ['stream', 'video', 'video']);
@@ -829,11 +1084,50 @@ function boot(o = {}) {
   assert.equal(d.activeElement, $('q'));
   $('q').value = 'foo';
   key(K.ok);
-  await until(() => cards().length === 2, 'resultados de búsqueda');
-  assert.deepEqual([...cards()].map((c) => c.querySelector('.nm').textContent), ['Bar', 'Foo']);
+  await until(() => cards().length === 3, 'resultados de búsqueda');
+  assert.deepEqual([...cards()].map((c) => c.querySelector('.nm').textContent), ['Bar', 'Foo Game', 'Foo'], 'directos, categorías y canales sin emitir');
+  assert.equal(cards()[1].classList.contains('g'), true, 'la categoría es una tarjeta de juego');
   assert.ok(cards()[0].querySelector('.vw'), 'el canal en directo muestra espectadores');
-  assert.ok(!cards()[1].querySelector('.vw'));
-  ok('Buscar: canales, en directo primero');
+  assert.ok(!cards()[2].querySelector('.vw'));
+  ok('Buscar: canales y categorías, en directo primero');
+
+  const appFoc = () => d.querySelector('#app .foc');
+  // historial de búsquedas bajo el cuadro: aparece al enfocarlo, se filtra al escribir, se navega con el mando y el azul olvida una entrada
+  assert.deepEqual(JSON.parse(w.localStorage.getItem('qh')), ['foo'], 'la búsqueda se recuerda');
+  assert.equal($('qhist').hidden, true, 'tras buscar la lista se oculta');
+  key(53);
+  assert.equal(appFoc(), $('q'));
+  assert.equal($('qhist').hidden, false, 'al enfocar el cuadro aparece el historial');
+  assert.deepEqual([...$('qhist').querySelectorAll('.hi:not(.hc)')].map((c) => c.textContent), ['foo']);
+  key(K.down);
+  assert.equal(appFoc().textContent, 'foo', 'abajo entra en el historial');
+  key(K.up);
+  assert.equal(appFoc(), $('q'), 'arriba vuelve al cuadro');
+  key(K.down); key(K.ok);
+  await until(() => $('qhist').hidden, 'la lista se oculta al elegir');
+  assert.equal($('q').value, 'foo', 'OK en una entrada la busca');
+  await until(() => cards().length === 3, 'resultados de la búsqueda elegida');
+  w.localStorage.setItem('qh', JSON.stringify(['zeta', 'Alfa', 'alfa2']));
+  key(53);
+  assert.equal($('qhist').querySelectorAll('.hi:not(.hc)').length, 3);
+  assert.equal($('qhist').lastElementChild.textContent, 'Limpiar historial', 'con contenido, el botón de limpiar va al final');
+  $('q').focus(); $('q').value = 'alf'; $('q').dispatchEvent(new w.Event('input', { bubbles: true }));
+  assert.deepEqual([...$('qhist').querySelectorAll('.hi:not(.hc)')].map((c) => c.textContent), ['Alfa', 'alfa2'], 'escribiendo se filtra');
+  $('q').blur(); key(53); key(K.down); key(K.down);
+  key(406);                                                  // azul
+  assert.deepEqual(JSON.parse(w.localStorage.getItem('qh')), ['zeta', 'alfa2'], 'el azul olvida la entrada resaltada');
+  assert.ok(appFoc() && $('qhist').contains(appFoc()), 'tras el azul el foco sigue en una entrada de la lista (no en un nodo suelto)');
+  key(K.back);
+  assert.equal(appFoc(), $('q'), 'Atrás desde el historial vuelve al cuadro');
+  key(K.down); key(K.down); key(K.down);
+  assert.equal(appFoc().textContent, 'Limpiar historial', 'el botón de limpiar se alcanza con el mando');
+  key(K.blue || 406);
+  assert.equal(JSON.parse(w.localStorage.getItem('qh')).length, 2, 'el azul no actúa sobre el botón');
+  key(K.ok);
+  assert.equal(w.localStorage.getItem('qh'), '[]', 'OK en el botón vacía el historial');
+  assert.equal($('qhist').hidden, true, 'y sin historial no se muestra la lista ni el botón');
+  assert.equal(appFoc(), $('q'), 'el foco vuelve al cuadro');
+  ok('Buscar: historial bajo el cuadro (mostrar al enfocar, filtrar, navegar, elegir, olvidar)');
 
   // Cerrar sesión: nunca con un OK suelto ni con pulsaciones repetidas
   focusTab('account'); key(K.ok);
@@ -2087,7 +2381,7 @@ function boot(o = {}) {
   await t.until(() => t.cards().length === 6, 'inicio en inglés');
   const tabs = [...t.d.querySelectorAll('#top .tab')].map((n) => n.textContent);
   assert.deepEqual(tabs.slice(0, 4), ['Home', 'Categories', 'Following', 'Videos']);
-  assert.equal(t.$('q').getAttribute('placeholder'), 'Search channel…');
+  assert.equal(t.$('q').getAttribute('placeholder'), 'Channel or category…');
   assert.equal(t.$('acct').textContent, 'Log in');
   assert.equal(t.d.documentElement.lang, 'en');
   ok('inglés: pestañas, buscador, botón de cuenta e idioma del documento');

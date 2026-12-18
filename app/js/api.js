@@ -4,7 +4,7 @@
   var GQL = 'https://gql.twitch.tv/gql';
   var CID = 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp';        // Client-ID del reproductor web (el mismo que usa Twire)
   var TOKEN_HASH = '0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712'; // PlaybackAccessToken (de Twire)
-  var PAGE = 24, MAX = 96;                              // tope de tarjetas en el DOM
+  var PAGE = 24, MAX = 96, CATS = 12;                   // tope de tarjetas en el DOM; CATS: categorías de una búsqueda
   var SF = 'id title viewersCount previewImageURL(width:440,height:248) broadcaster{login displayName} game{displayName}';
 
   function timeout(p, ms) {
@@ -120,7 +120,8 @@
     });
   }
 
-  // Búsqueda de canales (en directo o no). Si searchFor falla, se prueba el login exacto.
+  // Búsqueda de canales (en directo o no) y de categorías. Si searchFor falla, se prueba el login exacto; si falla la de
+  // categorías (searchCategories, verificada contra gql.twitch.tv: nombre, carátula y espectadores), simplemente no salen.
   function search(text) {
     var T = '{login displayName profileImageURL(width:150) stream{viewersCount}}';
     var q1 = query('{searchFor(userQuery:' + JSON.stringify(text) + ',platform:"web",options:{targets:[{index:CHANNEL}]}){channels{edges{item{... on User' + T + '}}}}}')
@@ -130,7 +131,14 @@
     var login = text.replace(/\s+/g, '').toLowerCase();
     var q2 = query('{user(login:' + JSON.stringify(login) + ')' + T + '}')
       .then(function (d) { return d.user ? [d.user] : []; }).catch(function () { return []; });
-    return Promise.all([q1, q2]).then(function (r) {
+    var q3 = query('{searchCategories(query:' + JSON.stringify(text) + ',first:' + CATS + '){edges{node{name displayName boxArtURL(width:285,height:380) viewersCount}}}}')
+      .then(function (d) {
+        return d.searchCategories.edges.map(function (e) {
+          var n = e.node;
+          return { type: 'game', key: n.name, name: n.displayName, viewers: n.viewersCount || 0, thumb: n.boxArtURL || '' };
+        });
+      }).catch(function () { return []; });
+    return Promise.all([q1, q2, q3]).then(function (r) {
       var seen = {}, items = [];
       r[1].concat(r[0]).forEach(function (u) {
         if (!u || !u.login || seen[u.login]) return;
@@ -140,8 +148,9 @@
           live: !!u.stream, viewers: u.stream ? u.stream.viewersCount || 0 : 0
         });
       });
-      items.sort(function (a, b) { return (b.live ? 1 : 0) - (a.live ? 1 : 0); });
-      return { items: items, cursor: null, hasNext: false };
+      // directos primero, luego las categorías y al final los canales sin emitir (que pueden ser muchos)
+      var live = items.filter(function (x) { return x.live; }), off = items.filter(function (x) { return !x.live; });
+      return { items: live.concat(r[2], off), cursor: null, hasNext: false };
     });
   }
 

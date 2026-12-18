@@ -13,6 +13,13 @@ html,body{margin:0;height:100%;background:#0e0e10;color:#efeff1;overflow:hidden;
 .iw .tab{margin-right:0}
 .iw #q{padding-left:3vw}
 #q{width:14vw;box-sizing:content-box}
+#qhist{position:absolute;top:100%;left:0;right:0;margin-top:.4vw;z-index:5;background:rgba(24,24,27,.97);border-radius:.6vw;padding:.4vw;box-shadow:0 .4vw 1.2vw rgba(0,0,0,.6)}
+.hi{padding:.5vw .8vw;border-radius:.4vw;color:#efeff1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hi:before{content:"\21BA";color:#adadb8;margin-right:.6vw}
+.hi.foc{background:#bf94ff;color:#000;outline:0}
+.hi.foc:before{color:#000}
+.hc{margin-top:.3vw;border-top:1px solid rgba(255,255,255,.15);border-radius:0 0 .4vw .4vw;color:#adadb8}
+.hc:before{content:"\2715"}
 #acct{margin:0 0 0 auto;color:#bf94ff;display:flex;align-items:center}
 .av{width:2.4vw;height:2.4vw;border-radius:50%;margin-right:.7vw}
 #lqr img{display:block;width:100%;height:100%}

@@ -16,6 +16,15 @@
   var pausedAt = 0;          // instante en que se pausó un directo (0 = no hay pausa pendiente de reanudar)
   var LIVE_SKIP_MS = 2000;   // pausa de un directo más larga que esto: al reanudar se salta al borde en vivo
   var LIVE_RELOAD_MS = 30000; // pausa tan larga que la lista HLS ya ha caducado: al reanudar se recarga el flujo
+  var LIVE_SYNC_MIN = 4;     // s por detrás del final de la lista (con la primera precarga) a los que arranca un directo por hls.js, como mínimo
+  var LIVE_SYNC_MAX = 10;    // y como máximo (tiene que quedar por debajo de LIVE_MAX)
+  var LIVE_MAX = 20;         // s: más atrás que esto, hls.js salta de nuevo al objetivo
+  var liveSyncNow = LIVE_SYNC_MIN;   // objetivo actual: según la duración del segmento del canal (ver onSegDur)
+  // Objetivo adaptativo: cada atasco por falta de datos (conexión lenta) sube el objetivo 1 s (hasta LIVE_EXTRA_MAX) y cada
+  // LIVE_CALM_MS sin atascos lo baja 0,5 s (hasta LIVE_EXTRA_MIN: el valor base medido en la TV; por debajo, 3 s con segmentos de 2 s, atascaba). Se recuerda entre sesiones ('llx').
+  var LIVE_EXTRA_MIN = 0, LIVE_EXTRA_MAX = 4, LIVE_CALM_MS = 60000, LIVE_GRACE_MS = 15000;
+  var lastSeekAt = 0, liveExtra = 0, liveBase = LIVE_SYNC_MIN, liveAdjAt = 0, liveStartAt = 0, backupUsedAt = 0;
+  var LIVE_DRIFT = 4;        // s de deriva sobre el objetivo: con más vídeo descargado por delante se salta dentro del búfer (cada salto recupera ≥ 4 s)
   var ADS_EVERY = 1000;      // ms entre lecturas de la lista de medios para ver anuncios nuevos
   var AD_LEAD = 2;           // s de antelación con que se silencia: el anuncio llega a la lista ~2-3 s antes de sonar
   var AD_TAIL = 2;           // s que sigue en silencio tras acabar el anuncio (la posición estimada no es exacta)
@@ -193,6 +202,7 @@
     Api.text(u).then(function (t) {
       if (id !== loadId || !isOpen) return;
       adFails = 0;
+      if (adblockHls && w.Adblock) t = Adblock.lowLatency(t);   // la lista tal como la ve hls.js (con la precarga): mismo borde que seekable
       var ad = Ads.playingAd(t, adLag(), AD_LEAD, AD_TAIL);
       if (adblockHls) ad = ad && Date.now() - adLeakAt < 10000;   // bloqueando: solo se silencia si un anuncio se cuela
       if (!ad) adBlock = false;
@@ -271,14 +281,28 @@
 
   // Lista de medios del mismo canal con el tipo de reproductor 'picture-by-picture', que Twitch sirve sin anuncios (a menor
   // calidad). Se usa solo mientras la lista normal trae únicamente anuncio. Cualquier fallo devuelve '' (el anuncio suena).
+  // Lista de respaldo: hls.js espera esta respuesta para refrescar la lista, así que el total tiene tope (~5 s). Solo se repite un
+  // fallo rápido (corte de red puntual), nunca un tiempo agotado.
+  function textRetry(u, t0) {
+    t0 = t0 || Date.now();
+    return Api.timeout(fetch(u).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }), 3000).then(null, function (e) {
+      if (Date.now() - t0 > 1500) throw e;
+      return new Promise(function (ok) { setTimeout(ok, 250); }).then(function () { return textRetry(u, t0); });
+    });
+  }
   function adBackup(done) {
+    backupUsedAt = Date.now();
     var id = loadId, name = quals[qi] ? quals[qi].name : '';
     function use(vars) {
       var u = '';
       for (var i = 0; i < vars.length; i++) if (vars[i].name === name) u = vars[i].url;
       if (!u && vars.length) u = vars[0].url;
       if (!u) { done(''); return; }
-      Api.text(u).then(function (t) { done(id === loadId ? t : ''); }, function () { backupVars = null; done(''); });
+      // un fallo de red puntual no puede dejar pasar el anuncio: se reintenta (si sigue fallando, la próxima vez pide token nuevo)
+      textRetry(u).then(function (t) { done(id === loadId ? t : ''); }, function () { backupVars = null; done(''); });
     }
     if (backupVars && Date.now() - backupAt < BACKUP_TTL) { use(backupVars); return; }
     fetchBackup().then(function (vars) { use(vars); }, function () { done(''); });
@@ -303,6 +327,33 @@
     fetchBackup().then(function () {}, function () {});
   }
 
+  // Objetivo de latencia (s tras el final de la lista) del directo actual.
+  function liveSync() { return liveSyncNow; }
+  function applySync() {
+    liveSyncNow = Math.min(LIVE_SYNC_MAX, Math.max(LIVE_SYNC_MIN, liveBase + liveExtra));
+    if (hls && hls.config) hls.config.liveSyncDuration = liveSyncNow;   // hls.js 0.14 lo lee en cada cálculo
+  }
+  function setExtra(x) {
+    x = Math.min(LIVE_EXTRA_MAX, Math.max(LIVE_EXTRA_MIN, x));
+    liveAdjAt = Date.now();
+    if (x === liveExtra) return;
+    liveExtra = x;
+    store('llx', String(x));
+    applySync();
+  }
+  // Atasco con hls.js: si no se debe a un cambio de anuncio/arranque/pausa, la conexión no da abasto con este objetivo.
+  function liveStalled() {
+    var now = Date.now();
+    if (!hls || !adblockHls || isVod || v.paused || v.seeking || document.hidden) return;
+    if (now - liveStartAt < LIVE_GRACE_MS || now - backupUsedAt < 20000) return;
+    if (now - lastSeekAt < 2000 || now - liveAdjAt < 10000) return;   // un salto propio, o el mismo bache de red (waiting-playing-waiting) ya contado
+    setExtra(liveExtra + 1);
+  }
+  // Sin atascos durante un rato: se vuelve a acercar al directo.
+  function liveCalm() {
+    if (hls && adblockHls && !v.paused && Date.now() - liveAdjAt >= LIVE_CALM_MS && Date.now() - liveStartAt >= LIVE_CALM_MS) setExtra(liveExtra - 0.5);
+  }
+
   function startAdblockHls(id) {
     if (!isOpen || id !== loadId || hlsStarting || unmuteFailed || !w.Adblock) return;
     if (hls) { keepPosition(); stopHls(); }
@@ -310,6 +361,11 @@
     if (!source) return;
     hlsStarting = true;
     hlsErrs = 0;
+    liveBase = LIVE_SYNC_MIN;
+    var saved = parseFloat(store('llx'));
+    liveExtra = isFinite(saved) ? Math.min(LIVE_EXTRA_MAX, Math.max(LIVE_EXTRA_MIN, saved)) : 0;
+    liveStartAt = liveAdjAt = Date.now();
+    applySync();
     flash(I18n.t('player.adblockOn'), 3000);
     w.Adblock.start(source, function (Hls, L) {
       if (!isOpen || id !== loadId || !hlsStarting) { hlsStarting = false; return; }
@@ -317,10 +373,21 @@
       var wasPlaying = !v.paused || !v.getAttribute('src');   // directo recién abierto: aún sin flujo, arranca solo
       keepPosition();
       stopMedia();
-      var inst = new Hls({
+      // Baja latencia: Twitch declara TARGETDURATION 5 con segmentos de 2 s, así que el valor de serie de hls.js
+      // (3 × targetduration) dejaba el vídeo 15 s por detrás del final de la lista. Se fija en segundos, contando con la
+      // precarga que adblock.js convierte en segmentos; la deriva tras un atasco la recupera catchUp (y, si es enorme, hls.js).
+      // El objetivo depende del segmento (medido en la TV, webOS 6.5, con la precarga promovida): con 3 s y segmentos de 4 s el
+      // búfer por delante bajaba a 0,5 s y había atascos; con segmentos de 2 s y 4 s hubo 0 atascos en 5 min (mínimo 1,4 s por
+      // delante). Por eso max(4, segmento + 2), que onSegDur actualiza antes de que hls.js calcule el arranque.
+      var cfg = {
         pLoader: L.pLoader, enableWorker: true,
+        liveSyncDuration: liveSync(), liveMaxLatencyDuration: LIVE_MAX,
         maxBufferLength: 30, maxMaxBufferLength: 60, maxBufferSize: 30 * 1000 * 1000
-      });
+      };
+      if (L.abrController) cfg.abrController = L.abrController;
+      // sin muestras reales al arrancar (el ABR ignora la precarga) hls.js partía de 500 kbps y se quedaba en 160p
+      if (w.Adblock.startEstimate) cfg.abrEwmaDefaultEstimate = w.Adblock.startEstimate();
+      var inst = new Hls(cfg);
       hls = inst;
       adblockHls = true;
       inst.on(Hls.Events.ERROR, function (ev, data) {
@@ -337,6 +404,7 @@
         if (wasPlaying) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
         info();
         warmBackup();
+        liveStartAt = Date.now();   // el arranque lento no cuenta como atasco
       });
       inst.attachMedia(v);
       inst.loadSource(source);
@@ -347,7 +415,14 @@
       if (!isOpen || id !== loadId) return;
       play();                                           // sin hls.js: reproductor nativo con la lista original
       flash(I18n.t('player.adblockFailed'), 4000);
-    }, { backup: adBackup, onLeak: function () { adLeakAt = Date.now(); } });
+    }, {
+      backup: adBackup,
+      onLeak: function () { adLeakAt = Date.now(); },
+      onSegDur: function (dur) {
+        liveBase = Math.max(LIVE_SYNC_MIN, dur + 2);
+        applySync();
+      }
+    });
   }
 
   function checkUnmute(id, known) {
@@ -486,6 +561,8 @@
     if (!isOpen || isVod || !v.getAttribute('src') || gap < LIVE_SKIP_MS) return;
     var edge = gap < LIVE_RELOAD_MS ? liveEdge() : null;
     if (edge !== null) {
+      // con hls.js el final de seekable incluye la precarga (aún descargándose): se salta liveSync() s antes, donde ya hay datos
+      if (hls) edge = Math.max(v.currentTime, edge - liveSync());
       try { v.currentTime = edge; } catch (e) { edge = null; }
     }
     if (edge === null) load();
@@ -495,6 +572,34 @@
   // de la lista y nunca se recupera solo). Tras STALL_MS sin datos salta al borde en vivo; si sigue parado, recarga el flujo.
   // Con hls.js (bloqueo de anuncios) recarga el flujo directamente.
   var stallT = 0, stallTries = 0;
+  // Deriva de un directo por hls.js: cada atasco suma su duración al retraso y el búfer se llena hasta el borde. Con más de
+  // liveSync() + LIVE_DRIFT s ya descargados por delante (8 con segmentos de 2 s, 10 con los de 4 s) durante CATCH_HOLD ms se salta dentro del búfer
+  // hasta dejar liveSync() s por delante (el mismo punto que el arranque); en régimen hay 1,4-3 s de más sobre el objetivo, no se llega al umbral.
+  // No pide nada a la red, pero en la TV (webOS 6.5) cada salto con currentTime, aunque caiga dentro del búfer, provoca un 'waiting' (un microcorte):
+  // por eso solo se salta con una deriva grande y como mucho una vez cada CATCH_GAP ms. Acelerar no sirve: playbackRate = 1.1 se acepta
+  // pero el vídeo sigue a 1× (comprobado). El reproductor nativo no se toca.
+  var CATCH_HOLD = 3000, CATCH_GAP = 30000, farSince = 0, caughtAt = 0;
+  function catchReset() { farSince = 0; }
+  function bufferEnd() {
+    try {
+      var b = v.buffered, t = v.currentTime;
+      for (var i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && b.end(i) > t) return b.end(i);
+    } catch (e) {}
+    return 0;
+  }
+  function catchUp() {
+    var end = isOpen && !isVod && hls && !v.paused && !v.seeking ? bufferEnd() : 0, now = Date.now();
+    if (!end) { catchReset(); return; }
+    if (end - v.currentTime > liveSync() + LIVE_DRIFT) {
+      if (!farSince) farSince = now;
+      if (now - farSince >= CATCH_HOLD && now - caughtAt >= CATCH_GAP) {
+        catchReset(); caughtAt = now;
+        // nunca hacia atrás (con el umbral relativo al objetivo no debería darse)
+        if (end - liveSync() > v.currentTime) { try { v.currentTime = end - liveSync(); } catch (e) {} }
+      }
+    } else farSince = 0;
+  }
+
   function stallStop() { clearTimeout(stallT); stallT = 0; stallTries = 0; }
   function stallWatch() {
     if (isVod || stallT || !isOpen) return;
@@ -595,9 +700,11 @@
   I18n.onChange(function () { if (isOpen && item) info(); });
 
   v.addEventListener('playing', function () { retried = false; stallStop(); say(''); renderState(); });
-  v.addEventListener('waiting', function () { if (isOpen) { say(I18n.t('loading')); stallWatch(); } });
+  v.addEventListener('seeking', function () { lastSeekAt = Date.now(); catchReset(); });
+  v.addEventListener('seeked', function () { lastSeekAt = Date.now(); });   // un salto (propio o tras un atasco): se mide desde cero
+  v.addEventListener('waiting', function () { catchReset(); if (isOpen) { say(I18n.t('loading')); stallWatch(); liveStalled(); } });
   v.addEventListener('stalled', stallWatch);
-  v.addEventListener('timeupdate', function () { updTime(); savePos(false); });
+  v.addEventListener('timeupdate', function () { updTime(); savePos(false); catchUp(); liveCalm(); });
   v.addEventListener('loadstart', function () { resumeTry = 0; });      // flujo nuevo (calidad, hls.js, reintento): intentos de salto de cero
   ['loadedmetadata', 'durationchange', 'canplay', 'playing', 'seeked'].forEach(function (e) { v.addEventListener(e, applyResume); });
   // Con src quitado (stop() al cerrar o al pasar a segundo plano) la pausa no cuenta: no es del usuario.

@@ -6,7 +6,9 @@
    cuanto agotase los primeros, así que en cuanto aparece un segmento de anuncio tras uno de la emisión se pide la lista del
    mismo canal con otro tipo de reproductor
    (el reproductor la da el callback opts.backup), que Twitch sirve sin anuncios. Si no hay respaldo, o falla, se devuelve la
-   lista original para no dejar el reproductor sin datos: ese anuncio suena y se avisa con opts.onLeak (ads.js lo silencia). */
+   lista original para no dejar el reproductor sin datos: ese anuncio suena y se avisa con opts.onLeak (ads.js lo silencia).
+   Antes de dejar pasar un anuncio se reutiliza la última lista limpia de esa misma URL (STALE_MS como mucho): hls.js ve una
+   lista sin novedades y vuelve a pedirla en unos segundos (otro intento del respaldo) en vez de recibir los segmentos del anuncio. */
 (function (w) {
   'use strict';
 
@@ -61,8 +63,49 @@
     }).join('\n');
   }
 
+  /* Baja latencia: (1) quita #EXT-X-START (con un anuncio de inicio Twitch pone TIME-OFFSET=0 y hls.js empezaría por el
+     principio de la ventana, ~30 s por detrás) y (2) convierte la PRIMERA línea #EXT-X-TWITCH-PREFETCH (el segmento que el
+     CDN está emitiendo ahora, ~2 s por delante del último completo) en un segmento normal: su petición termina cuando se
+     acaba de emitir. Solo la primera: justo antes de un anuncio, con la lista aún toda "live", las siguientes ya apuntan a
+     segmentos del anuncio (visto en directos reales, 3 de 3). Y solo si la lista acaba en un segmento de la emisión.
+     Duración: la del último segmento. */
+  var promoted = [];   // URLs promovidas por lowLatency (las últimas 50, sin duplicados)
+  function isPromoted(url) { return !!url && promoted.indexOf(url) >= 0; }
+
+  function lowLatency(text) {
+    var lines = String(text).split(/\r?\n/), out = [], dur = '', last = '', i, l, m;
+    for (i = 0; i < lines.length; i++) {
+      l = lines[i];
+      if (l.indexOf('#EXT-X-START:') === 0) continue;
+      if ((m = /^#EXTINF:([\d.]+),?(.*)$/.exec(l))) { dur = m[1]; last = m[2]; }
+      out.push(l);
+    }
+    if (last === 'live' && dur) {
+      for (i = 0; i < out.length; i++) {
+        if (out[i].indexOf('#EXT-X-TWITCH-PREFETCH:') === 0) {
+          m = out[i].slice(23);
+          if (promoted.indexOf(m) < 0) { promoted.push(m); if (promoted.length > 50) promoted.shift(); }
+          out[i] = '#EXTINF:' + dur + ',live\n' + m;
+          break;
+        }
+      }
+    }
+    return out.join('\n');
+  }
+
+  /* Duración (s) del último segmento de una lista de medios (0 si no hay #EXTINF). Con ella player.js ajusta el objetivo de
+     latencia: el búfer por delante de la reproducción baja a ~0,5 s con segmentos de 4 s y un objetivo de 3 s. */
+  function segDuration(text) {
+    var re = /^#EXTINF:([\d.]+)/gm, m, d = 0;
+    while ((m = re.exec(String(text)))) d = parseFloat(m[1]);
+    return d > 0 && isFinite(d) ? d : 0;
+  }
+
+  var STALE_MS = 15000;   // cuánto tiempo se puede repetir la última lista limpia mientras el respaldo falla
+
   function makeAdblockLoaders(Hls, opts) {
     opts = opts || {};
+    var clean = {};       // url de la lista de medios -> { text, at }: última lista sin anuncios entregada a hls.js
     var Base = Hls && Hls.DefaultConfig && Hls.DefaultConfig.loader;
 
     function Playlist(config) { if (Base) Base.call(this, config); }
@@ -72,14 +115,25 @@
       var cb = {
         onSuccess: function (response, stats, ctx, xhr) {
           var txt = response && response.data;
-          function pass() { if (callbacks.onSuccess) callbacks.onSuccess(response, stats, ctx, xhr); }
+          var stale = false;   // se entrega la lista limpia de antes: no cuenta como nueva
+          function pass() {
+            if (typeof response.data === 'string' && response.data.indexOf('#EXT-X-STREAM-INF') < 0) {
+              try { if (!stale && response.data.indexOf('#EXTINF:') >= 0 && !needsBackup(response.data)) clean[context.url] = { text: response.data, at: Date.now() }; } catch (e) {}
+              try { response.data = lowLatency(response.data); } catch (e) {}
+              // antes de entregarla: hls.js calcula la posición de arranque al procesar esta lista
+              if (opts.onSegDur) { try { var sd = segDuration(response.data); if (sd) opts.onSegDur(sd); } catch (e) {} }
+            }
+            if (callbacks.onSuccess) callbacks.onSuccess(response, stats, ctx, xhr);
+          }
           if (typeof txt === 'string' && txt.indexOf('#EXTM3U') === 0 && txt.indexOf('#EXT-X-STREAM-INF') < 0) {
             var all = false, need = false;
             try { all = onlyAds(txt); need = needsBackup(txt); } catch (e) {}
             if (need && opts.backup) {
-              opts.backup(function (clean) {
-                var good = typeof clean === 'string' && clean.indexOf('#EXTINF:') >= 0 && !needsBackup(clean) && !onlyAds(clean);
-                if (good) response.data = clean;
+              opts.backup(function (fresh) {
+                var good = typeof fresh === 'string' && fresh.indexOf('#EXTINF:') >= 0 && !needsBackup(fresh) && !onlyAds(fresh);
+                var last = clean[context.url];
+                if (good) response.data = fresh;
+                else if (all && last && Date.now() - last.at < STALE_MS) { response.data = last.text; stale = true; }   // sin novedades: no se deja pasar el anuncio
                 else if (all) { if (opts.onLeak) opts.onLeak(); }
                 else { try { response.data = filterVariantPlaylist(txt); } catch (e) {} }
                 pass();
@@ -98,7 +152,56 @@
       Base.prototype.load.call(this, context, config, cb);
     };
 
-    return { pLoader: Playlist };
+    var res = { pLoader: Playlist };
+
+    /* Un fragmento promovido (ver lowLatency) se pide antes de terminar de emitirse: sus datos llegan al ritmo de emisión
+       (~4 s de descarga para 4 s de vídeo en la TV; los ya completos tardan ~60 ms). El estimador de hls.js tomaría eso por
+       el ancho de banda (≈ bitrate del nivel actual) y Auto no subiría de calidad, y _abandonRulesCheck lo abortaría por lento. */
+    var BaseAbr = Hls && Hls.DefaultConfig && Hls.DefaultConfig.abrController;
+    if (BaseAbr) {
+      var Abr = function (hls) { BaseAbr.call(this, hls); };
+      Abr.prototype = Object.create(BaseAbr.prototype);
+      Abr.prototype.constructor = Abr;
+      var fragPromoted = function (f) { return !!f && (isPromoted(f.relurl) || isPromoted(f.url)); };
+      Abr.prototype._abandonRulesCheck = function () {
+        if (fragPromoted(this.fragCurrent)) return;
+        return BaseAbr.prototype._abandonRulesCheck.apply(this, arguments);
+      };
+      Abr.prototype.onFragBuffered = function (data) {
+        var f = data && data.frag, st = data && data.stats;
+        if (fragPromoted(f) && !f.bitrateTest && st && f.duration && (st.tload - st.tfirst) <= f.duration * 1000 * 1.2) return;
+        var r = BaseAbr.prototype.onFragBuffered.apply(this, arguments);
+        saveEstimate(this);   // llegó aquí: hubo muestra real (los promovidos a ritmo de emisión ya han salido arriba)
+        return r;
+      };
+      res.abrController = Abr;
+    }
+    return res;
+  }
+
+  /* Estimación de ancho de banda inicial para hls.js. Como el ABR ignora la precarga promovida (ver makeAdblockLoaders), al
+     arrancar no hay ninguna muestra real y hls.js usa abrEwmaDefaultEstimate (500 kbps de serie): se quedaba en 160p hasta que
+     llegaba una muestra real, que podía tardar mucho. Se guarda la última estimación real (llbw, bps) y se usa para arrancar. */
+  var BW_KEY = 'llbw', BW_MIN = 1e6, BW_MAX = 5e7, BW_DEF = 5e6, BW_EVERY = 10000;
+
+  function startEstimate() {
+    var n = NaN;
+    try { n = parseInt(localStorage.getItem(BW_KEY), 10); } catch (e) {}
+    if (!isFinite(n) || n <= 0) return BW_DEF;
+    return Math.min(BW_MAX, Math.max(BW_MIN, n));
+  }
+
+  function saveEstimate(abr) {
+    try {
+      var now = Date.now();
+      if (abr._bwSavedAt && now - abr._bwSavedAt < BW_EVERY) return;
+      var est = abr._bwEstimator;
+      if (!est || (est.canEstimate && !est.canEstimate()) || !est.getEstimate) return;
+      var bw = Math.round(est.getEstimate());
+      if (!isFinite(bw) || bw <= 0) return;
+      abr._bwSavedAt = now;
+      localStorage.setItem(BW_KEY, String(bw));
+    } catch (e) {}
   }
 
   function start(url, ok, fail, opts) {
@@ -111,5 +214,5 @@
     }, fail);
   }
 
-  w.Adblock = { onlyAds: onlyAds, needsBackup: needsBackup, filterVariantPlaylist: filterVariantPlaylist, makeAdblockLoaders: makeAdblockLoaders, start: start };
+  w.Adblock = { onlyAds: onlyAds, needsBackup: needsBackup, filterVariantPlaylist: filterVariantPlaylist, lowLatency: lowLatency, segDuration: segDuration, isPromoted: isPromoted, startEstimate: startEstimate, makeAdblockLoaders: makeAdblockLoaders, start: start };
 })(window);

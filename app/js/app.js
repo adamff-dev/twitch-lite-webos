@@ -3,7 +3,7 @@
 (function () {
   'use strict';
   var $ = function (i) { return document.getElementById(i); };
-  var app = $('app'), grid = $('grid'), content = $('content'), msg = $('msg'), crumb = $('crumb'), qin = $('q'), acct = $('acct'), atoast = $('atoast');
+  var app = $('app'), grid = $('grid'), content = $('content'), msg = $('msg'), crumb = $('crumb'), qin = $('q'), qhist = $('qhist'), acct = $('acct'), atoast = $('atoast');
   var tabEls = document.querySelectorAll('.tab');
   var TABS = ['streams', 'games', 'following', 'videos', 'search', 'account'];
   var COLS = { stream: 4, video: 4, game: 6, channel: 6 };   // deben coincidir con el CSS
@@ -51,12 +51,55 @@
     grid.insertAdjacentHTML('beforeend', h);
   }
 
+  /* ---------- historial de búsquedas ---------- */
+  // Las últimas HIST_MAX búsquedas (localStorage 'qh', más reciente primero). Se muestran bajo el cuadro de búsqueda mientras
+  // tiene el foco (resaltado con el mando o escribiendo), filtradas por lo que se va escribiendo.
+  var HIST_KEY = 'qh', HIST_MAX = 8, histOff = false, histHtml = '';
+  function histLoad() {
+    var a = [];
+    try { a = JSON.parse(localStorage.getItem(HIST_KEY)); } catch (e) {}
+    return Array.isArray(a) ? a.filter(function (x) { return typeof x === 'string' && x; }).slice(0, HIST_MAX) : [];
+  }
+  function histSave(a) { try { localStorage.setItem(HIST_KEY, JSON.stringify(a.slice(0, HIST_MAX))); } catch (e) {} }
+  function histAdd(t) {
+    var low = t.toLowerCase();
+    histSave([t].concat(histLoad().filter(function (x) { return x.toLowerCase() !== low; })));
+  }
+  function histRemove(t) { histSave(histLoad().filter(function (x) { return x !== t; })); }
+  function histInHist(el) { return !!el && qhist.contains(el); }
+  // Muestra u oculta la lista según el foco; conserva la entrada resaltada si sigue existiendo.
+  function histSync() {
+    var want = !histOff && (foc === qin || document.activeElement === qin || histInHist(foc));
+    var typed = document.activeElement === qin ? qin.value.replace(/^\s+|\s+$/g, '').toLowerCase() : '';
+    var list = want ? histLoad().filter(function (x) { return !typed || (x.toLowerCase().indexOf(typed) >= 0 && x.toLowerCase() !== typed); }) : [];
+    var wasIn = histInHist(foc), keep = wasIn ? foc.textContent : null, at = wasIn ? Array.prototype.indexOf.call(qhist.children, foc) : -1, h = '', i;
+    for (i = 0; i < list.length; i++) h += '<div class="hi" data-h="' + i + '">' + esc(list[i]) + '</div>';
+    if (list.length) h += '<div class="hi hc">' + esc(I18n.t('search.clear')) + '</div>';   // botón para vaciar el historial
+    if (h !== histHtml) { histHtml = h; qhist.innerHTML = h; }   // (innerHTML ya lleva la clase foc: no sirve para comparar)
+    qhist.hidden = !list.length;
+    if (wasIn && !qhist.contains(foc)) {            // la entrada resaltada ya no existe
+      foc = null;
+      var again = null;
+      for (i = 0; keep !== null && i < qhist.children.length; i++) if (qhist.children[i].textContent === keep) again = qhist.children[i];
+      setFocus(again || qhist.children[Math.min(at, qhist.children.length - 1)] || qin);   // la misma, o la que ocupa su sitio
+    }
+  }
+  function histClear() { histSave([]); histSync(); }
+  function histPick(el) {
+    if (el.classList.contains('hc')) { histClear(); return; }
+    qin.value = el.textContent;
+    setFocus(qin);
+    qin.blur();
+    doSearch();
+  }
+
   /* ---------- foco ---------- */
   function setFocus(el) {
     if (!el) return;
     if (foc) foc.classList.remove('foc');
     foc = el;
     el.classList.add('foc');
+    if (el !== qin && !histInHist(el)) histOff = false;
     if (content.contains(el)) {
       // offsetTop es relativo a #content y no cambia con el scroll: no fuerza medir cada rect
       var H = content.clientHeight, pad = H * 0.04, top = el.offsetTop - content.scrollTop;
@@ -68,6 +111,7 @@
         if (idx >= view.items.length - 8) loadMore(false);
       }
     }
+    histSync();
   }
 
   function focusIdx(i) { setFocus(grid.children[i]); }
@@ -77,10 +121,17 @@
   function move(dir) {
     if (!foc || !document.body.contains(foc)) { setFocus(activeTab()); return; }
     var di = foc.getAttribute('data-i'), n = view.items.length;
+    if (histInHist(foc)) {                                // historial de búsquedas
+      var hs = Array.prototype.slice.call(qhist.children), hk = hs.indexOf(foc);
+      if (dir === 'down' && hk < hs.length - 1) setFocus(hs[hk + 1]);
+      else if (dir === 'up') setFocus(hk > 0 ? hs[hk - 1] : qin);
+      return;
+    }
     if (di === null) {                                    // barra superior
       var els = topEls(), k = els.indexOf(foc);
       if (dir === 'left' && k > 0) setFocus(els[k - 1]);
       else if (dir === 'right' && k < els.length - 1) setFocus(els[k + 1]);
+      else if (dir === 'down' && foc === qin && !qhist.hidden) setFocus(qhist.children[0]);   // al historial
       else if (dir === 'down' && n) focusIdx(Math.min(view.focus, n - 1));   // vuelve a la última tarjeta
       return;
     }
@@ -201,6 +252,7 @@
   function doSearch() {
     var text = qin.value.replace(/^\s+|\s+$/g, '');
     if (!text) return;
+    histAdd(text); histOff = true; histSync();
     stack = [];
     views.search = makeView({
       tab: 'search', fetch: function () { return Api.search(text); }, empty: 'empty.searchFor', vars: { q: text }
@@ -234,6 +286,7 @@
   function itemOf(el) { return view.items[+el.getAttribute('data-i')]; }
 
   function activate(el) {
+    if (histInHist(el)) { histPick(el); return; }
     var tab = el.getAttribute('data-tab');
     if (tab) {
       if (tab === 'search') { qin.focus(); return; }     // abre el teclado en pantalla
@@ -258,6 +311,7 @@
 
   // Atrás: sale de la vista anidada → de la cuadrícula a las pestañas → a Inicio → (2 veces seguidas) cierra la app.
   function back() {
+    if (histInHist(foc)) { setFocus(qin); return; }
     if (stack.length) { showView(stack.pop()); return; }
     if (foc && grid.contains(foc)) { setFocus(activeTab()); return; }
     if (view.tab !== 'streams') { refreshTab('streams'); return; }   // volver a Inicio también lo recarga
@@ -289,6 +343,7 @@
     if (k === 'green') { Settings.open(Player.chatShown() ? Settings.freeSide() : ''); return; }   // ajustes (sobre el reproductor se aparta del chat)
     if (Player.isOpen() && Notify.key(k)) return;        // aviso de directo a la vista: Amarillo (ver) / Azul (cerrar)
     if (Player.isOpen()) { Player.key(k); return; }
+    if (k === 'blue' && histInHist(foc) && !foc.classList.contains('hc')) { histRemove(foc.textContent); histSync(); return; }   // azul: olvida la búsqueda resaltada
     if (k === 'ok') { if (foc) activate(foc); }
     else if (k === 'back') back();
     else if (k === 'refresh') refreshTab(view.tab);
@@ -299,11 +354,21 @@
     else if (k === 'pgup' || k === 'pgdn') page(k === 'pgup' ? -1 : 1);
     else if (k.charAt(0) === 't' && k.length === 2) {    // 1-6: Inicio, Categorías, Siguiendo, Vídeos, Buscar, Cuenta (Entrar)
       var name = TABS[+k.charAt(1)];
-      if (name === 'search') setFocus(qin);
+      if (name === 'search') { histOff = false; setFocus(qin); histSync(); }
       else if (name === 'account') activate(acct);
       else refreshTab(name);
     }
     else if (k === 'left' || k === 'right' || k === 'up' || k === 'down') move(k);
+  });
+
+  qin.addEventListener('focus', function () { histOff = false; histSync(); });
+  qin.addEventListener('blur', function () { setTimeout(histSync, 0); });
+  qin.addEventListener('input', function () { histOff = false; histSync(); });
+  qhist.addEventListener('mousedown', function (e) { e.preventDefault(); });     // pulsar una entrada con el puntero no quita el foco antes del clic
+  qhist.addEventListener('click', function (e) {
+    var el = e.target;
+    while (el && el !== qhist && !(el.classList && el.classList.contains('hi'))) el = el.parentNode;
+    if (el && el !== qhist) histPick(el);
   });
 
   /* ---------- idioma ---------- */
