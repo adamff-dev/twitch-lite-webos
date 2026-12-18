@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const login = process.argv[2] || '-', secs = +process.argv[3] || 90, port = +process.argv[4] || 9333;
-const dist = process.env.DIST || path.join(root, 'dist');
+const dist = path.resolve(process.env.DIST || path.join(root, 'dist'));
 const edgePath = process.env.EDGE || ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe']
   .find((p) => fs.existsSync(p));
 if (!edgePath) throw new Error('No se encontró msedge.exe (variable EDGE)');

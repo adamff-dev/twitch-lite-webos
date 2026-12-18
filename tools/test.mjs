@@ -296,6 +296,10 @@ function boot(o = {}) {
   assert.equal(th.Authorization, 'OAuth acc1', 'con sesión: el token va con la cuenta');
   assert.equal(th['Client-ID'], TVID);
   assert.equal(th['X-Device-Id'].length, 32);
+  await pt.w.Api.playback({ type: 'stream', login: 'x' }, 'picture-by-picture');
+  assert.equal(tokenCalls(pt).length, 2);
+  assert.equal(tokenCalls(pt)[1].opts.headers.Authorization, undefined, 'el respaldo de anuncios va SIEMPRE anónimo (con sesión Twitch también le sirve el anuncio)');
+  assert.equal(tokenCalls(pt)[1].opts.headers['Client-ID'], WEBID);
   pt = boot({ clientId: 'cid123', ls: { tauth: JSON.stringify({ access: 'acc1', userId: '42', login: 'demo_user', cid: 'cid123' }) } });
   await pt.w.Api.playback({ type: 'stream', login: 'x' });
   assert.equal(tokenCalls(pt)[0].opts.headers.Authorization, undefined, 'con otro Client-ID la sesión no sirve para el GraphQL: anónimo');

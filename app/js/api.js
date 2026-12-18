@@ -332,7 +332,9 @@
       },
       extensions: { persistedQuery: { version: 1, sha256Hash: TOKEN_HASH } }
     }];
-    return tokenPost(body).then(function (j) {
+    // El respaldo anti-anuncios (playerType distinto de 'site') se pide SIEMPRE como anónimo: con la sesión del usuario Twitch le sirve
+    // también el anuncio en la lista 'picture-by-picture' (visto en la TV con sesión; anónimo da emisión limpia).
+    return (playerType && playerType !== 'site' ? post(body) : tokenPost(body)).then(function (j) {
       var d = (Array.isArray(j) ? j[0] : j).data;
       var t = d && (vod ? d.videoPlaybackAccessToken : d.streamPlaybackAccessToken);
       if (!t) {

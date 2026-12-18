@@ -183,7 +183,7 @@
   // Seguros para no dejar el audio mudo por error: tope de AD_MAX_MS seguidos y se suelta tras AD_FAILS lecturas fallidas.
   var adT = 0, adOn = false, adWasMuted = false, adSince = 0, adFails = 0, adBlock = false;
   var AD_MAX_MS = 180000, AD_FAILS = 3;
-  var adblockHls = false, adLeakAt = 0, backupVars = null, backupAt = 0, backupT = 0, backupP = null;
+  var adblockHls = false, adLeakAt = 0, backupVars = null, backupAt = 0, backupT = 0, backupP = null, backupPT = 0;
   var BACKUP_TTL = 240000, BACKUP_WARM = 150000;
   function setAd(on) {
     if (on === adOn) return;
@@ -317,30 +317,56 @@
       return new Promise(function (ok) { setTimeout(ok, 250); }).then(function () { return textRetry(u, t0); });
     });
   }
+  // Si la lista de respaldo trae anuncio (en la TV, con sesión iniciada, a veces 'picture-by-picture' también lo sirve) o falla, se
+  // prueba con un token nuevo del mismo tipo y luego con los demás (BACKUP_BUDGET ms como mucho). El que funciona queda como preferido.
+  var BACKUP_TYPES = ['picture-by-picture', 'popout', 'embed', 'proper'], bkTi = 0, BACKUP_BUDGET = 6000;
+  function cleanList(t) {
+    return typeof t === 'string' && t.indexOf('#EXTINF:') >= 0 && !(w.Adblock && (Adblock.needsBackup(t) || Adblock.onlyAds(t)));
+  }
   function adBackup(done) {
     backupUsedAt = Date.now();
-    var id = loadId, name = quals[qi] ? quals[qi].name : '';
-    function use(vars) {
+    var id = loadId, name = quals[qi] ? quals[qi].name : '', t0 = Date.now(), tried = 0;
+    function pick(vars) {
       var u = '';
       for (var i = 0; i < vars.length; i++) if (vars[i].name === name) u = vars[i].url;
       if (!u && vars.length) u = vars[0].url;
-      if (!u) { done(''); return; }
-      // un fallo de red puntual no puede dejar pasar el anuncio: se reintenta (si sigue fallando, la próxima vez pide token nuevo)
-      textRetry(u).then(function (t) { done(id === loadId ? t : ''); }, function () { backupVars = null; done(''); });
+      return u;
     }
-    if (backupVars && Date.now() - backupAt < BACKUP_TTL) { use(backupVars); return; }
-    fetchBackup().then(function (vars) { use(vars); }, function () { done(''); });
+    function next(last) {                                  // último intento fallido: otro tipo de reproductor, mientras quede margen
+      // 1.º reintento: el mismo tipo con token nuevo (en la TV, el que se pidió a la vez que el del directo traía anuncio y el de
+      // unos segundos después no); después, los demás tipos
+      if (id !== loadId || ++tried > BACKUP_TYPES.length || Date.now() - t0 > BACKUP_BUDGET) { done(''); return; }
+      var ti = (bkTi + tried - 1) % BACKUP_TYPES.length;
+      backupVars = null; backupP = null;                   // token nuevo
+      attempt(ti);
+    }
+    function attempt(ti) {
+      var cached = ti === bkTi && backupVars && Date.now() - backupAt < BACKUP_TTL;
+      (cached ? Promise.resolve(backupVars) : fetchBackup(ti)).then(function (vars) {
+        var u = pick(vars);
+        if (!u) { next(); return; }
+        // un fallo de red puntual no puede dejar pasar el anuncio: se reintenta (si sigue fallando, la próxima vez pide token nuevo)
+        textRetry(u).then(function (t) {
+          if (id !== loadId) { done(''); return; }
+          if (cleanList(t)) { if (ti !== bkTi) { bkTi = ti; backupVars = vars; backupAt = Date.now(); } done(t); }
+          else next();
+        }, function () { backupVars = null; next(); });
+      }, function () { next(); });
+    }
+    attempt(bkTi);
   }
-  function fetchBackup() {
-    if (backupP) return backupP;                        // una sola petición a la vez
+  function fetchBackup(ti) {
+    if (ti === undefined) ti = bkTi;
+    if (backupP && backupPT === ti) return backupP;      // una sola petición a la vez
     var id = loadId;
     function end() { if (id === loadId) backupP = null; }
-    backupP = Api.playback(item, 'picture-by-picture').then(function (r) {
-      end();
-      if (id === loadId) { backupVars = r.variants; backupAt = Date.now(); }
+    backupPT = ti;
+    var p = backupP = Api.playback(item, BACKUP_TYPES[ti]).then(function (r) {
+      if (backupP === p) end();
+      if (id === loadId && ti === bkTi) { backupVars = r.variants; backupAt = Date.now(); }
       return r.variants;
-    }, function (e) { end(); throw e; });
-    return backupP;
+    }, function (e) { if (backupP === p) end(); throw e; });
+    return p;
   }
   // El token y la lista maestra del respaldo se piden con antelación (y se renuevan): así, cuando llega un anuncio, solo falta
   // pedir la lista de medios y el vídeo no se queda sin datos esperándolos.
