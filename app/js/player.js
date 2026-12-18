@@ -325,14 +325,18 @@
   }
   function adBackup(done) {
     backupUsedAt = Date.now();
-    var id = loadId, name = quals[qi] ? quals[qi].name : '', t0 = Date.now(), tried = 0;
+    var id = loadId, name = quals[qi] ? quals[qi].name : '', t0 = Date.now(), tried = 0, over = false, dl = 0;
+    // hls.js espera este callback para refrescar la lista: tope duro para toda la cadena (un intento suelto puede tardar >20 s)
+    var finish = done;
+    done = function (t) { if (over) return; over = true; clearTimeout(dl); finish(t); };
+    dl = setTimeout(function () { done(''); }, BACKUP_BUDGET);
     function pick(vars) {
       var u = '';
-      for (var i = 0; i < vars.length; i++) if (vars[i].name === name) u = vars[i].url;
-      if (!u && vars.length) u = vars[0].url;
+      for (var i = 0; i < vars.length; i++) if (vars[i].name === name && !vars[i].hevc) u = vars[i].url;
+      for (i = 0; !u && i < vars.length; i++) if (!vars[i].hevc) u = vars[i].url;   // sin coincidencia (Auto): la primera que no sea HEVC/AV1
       return u;
     }
-    function next(last) {                                  // último intento fallido: otro tipo de reproductor, mientras quede margen
+    function next() {                                  // último intento fallido: otro tipo de reproductor, mientras quede margen
       // 1.º reintento: el mismo tipo con token nuevo (en la TV, el que se pidió a la vez que el del directo traía anuncio y el de
       // unos segundos después no); después, los demás tipos
       if (id !== loadId || ++tried > BACKUP_TYPES.length || Date.now() - t0 > BACKUP_BUDGET) { done(''); return; }
@@ -350,7 +354,7 @@
           if (id !== loadId) { done(''); return; }
           if (cleanList(t)) { if (ti !== bkTi) { bkTi = ti; backupVars = vars; backupAt = Date.now(); } done(t); }
           else next();
-        }, function () { backupVars = null; next(); });
+        }, function () { if (ti === bkTi) backupVars = null; next(); });
       }, function () { next(); });
     }
     attempt(bkTi);

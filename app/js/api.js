@@ -343,7 +343,7 @@
       }
       var master = 'https://usher.ttvnw.net/' + (vod ? 'vod/' + encodeURIComponent(item.id) : 'api/channel/hls/' + encodeURIComponent(item.login)) + '.m3u8' +
         '?player=' + encodeURIComponent(w.Settings ? Settings.get('usher') : 'twitchweb') + '&token=' + encodeURIComponent(t.value) + '&sig=' + t.signature +
-        '&allow_audio_only=true&allow_source=true&type=any&fast_bread=true&platform=web&supported_codecs=' + codecs() + '&p=' + Math.floor(Math.random() * 1e6);
+        '&allow_audio_only=true&allow_source=true&type=any&fast_bread=true&platform=web&supported_codecs=' + (playerType && playerType !== 'site' ? 'h264' : codecs()) + '&p=' + Math.floor(Math.random() * 1e6);
       return timeout(fetch(master), 10000).then(function (r) {
         if (r.status === 404 || r.status === 403) {
           if (vod) return subonly(item.id);

@@ -132,7 +132,7 @@
               opts.backup(function (fresh) {
                 var good = typeof fresh === 'string' && fresh.indexOf('#EXTINF:') >= 0 && !needsBackup(fresh) && !onlyAds(fresh);
                 var last = clean[context.url];
-                if (good) response.data = fresh;
+                if (good) { try { response.data = filterVariantPlaylist(fresh); } catch (e) { response.data = fresh; } }   // quita restos de anuncio al principio
                 else if (all && last && Date.now() - last.at < STALE_MS) { response.data = last.text; stale = true; }   // sin novedades: no se deja pasar el anuncio
                 else if (all) { if (opts.onLeak) opts.onLeak(); }
                 else { try { response.data = filterVariantPlaylist(txt); } catch (e) {} }
