@@ -411,10 +411,13 @@
   function liveCushion() {
     var now = Date.now();
     if (!hls || !adblockHls || isVod || v.paused || v.seeking || document.hidden) return;
-    if (now - cushionAt < CUSHION_GAP || now - lastSeekAt < 2000) return;
+    if (now - cushionAt < CUSHION_GAP || now - lastSeekAt < 2000 || now - backupUsedAt < 20000) return;   // (tras un cambio de anuncio no: ahí hay huecos, no borde)
     try {
       var b = v.buffered, t = v.currentTime, from = -1, end = -1;
-      for (var i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && b.end(i) >= t - 0.3) { from = b.start(i); end = b.end(i); }
+      for (var i = 0; i < b.length; i++) {
+        if (b.start(i) <= t + 0.5 && b.end(i) >= t - 0.3) { from = b.start(i); end = b.end(i); }
+        else if (b.start(i) > t) return;                       // hay vídeo más adelante: es un hueco, no el borde (lo salta hls.js)
+      }
       if (from < 0 || end - t > 1) return;                  // sin buffer, o ya hay colchón
       var target = Math.max(from + 0.3, end - liveSync());
       if (target >= t - 1) return;                           // no hay pasado suficiente al que volver
