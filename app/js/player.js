@@ -403,6 +403,25 @@
     if (now - lastSeekAt < 2000 || now - liveAdjAt < 10000) return;   // un salto propio, o el mismo bache de red (waiting-playing-waiting) ya contado
     setExtra(liveExtra + 1);
   }
+  // Tras un atasco el vídeo queda pegado al borde del directo, sin vídeo por delante, y como los segmentos nuevos solo llegan al ritmo de la
+  // emisión se vuelve a parar en cada uno (esperas cada ~2 s, medido también con red sin límite). El único remedio es recuperar el
+  // colchón: se retrocede dentro del búfer ya descargado (hls.js conserva el pasado) hasta dejar liveSync() s por delante. Como mucho
+  // una vez cada CUSHION_GAP ms (en la TV cada salto provoca un microcorte) y solo si hay vídeo detrás donde volver.
+  var CUSHION_GAP = 12000, cushionAt = 0;
+  function liveCushion() {
+    var now = Date.now();
+    if (!hls || !adblockHls || isVod || v.paused || v.seeking || document.hidden) return;
+    if (now - cushionAt < CUSHION_GAP || now - lastSeekAt < 2000) return;
+    try {
+      var b = v.buffered, t = v.currentTime, from = -1, end = -1;
+      for (var i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && b.end(i) >= t - 0.3) { from = b.start(i); end = b.end(i); }
+      if (from < 0 || end - t > 1) return;                  // sin buffer, o ya hay colchón
+      var target = Math.max(from + 0.3, end - liveSync());
+      if (target >= t - 1) return;                           // no hay pasado suficiente al que volver
+      cushionAt = now; catchReset();
+      v.currentTime = target;
+    } catch (e) {}
+  }
   // Sin atascos durante un rato: se vuelve a acercar al directo.
   function liveCalm() {
     if (hls && adblockHls && !v.paused && Date.now() - liveAdjAt >= LIVE_CALM_MS && Date.now() - liveStartAt >= LIVE_CALM_MS) setExtra(liveExtra - 0.5);
@@ -760,7 +779,7 @@
   v.addEventListener('playing', function () { retried = false; stallStop(); say(''); renderState(); });
   v.addEventListener('seeking', function () { lastSeekAt = Date.now(); catchReset(); });
   v.addEventListener('seeked', function () { lastSeekAt = Date.now(); });   // un salto (propio o tras un atasco): se mide desde cero
-  v.addEventListener('waiting', function () { catchReset(); if (isOpen) { say(I18n.t('loading')); stallWatch(); liveStalled(); } });
+  v.addEventListener('waiting', function () { catchReset(); if (isOpen) { say(I18n.t('loading')); stallWatch(); liveStalled(); liveCushion(); } });
   v.addEventListener('stalled', stallWatch);
   v.addEventListener('timeupdate', function () { updTime(); savePos(false); catchUp(); liveCalm(); });
   v.addEventListener('loadstart', function () { resumeTry = 0; });      // flujo nuevo (calidad, hls.js, reintento): intentos de salto de cero

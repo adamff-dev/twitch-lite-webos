@@ -4,7 +4,9 @@
 //
 //   npm run build && node tools/web-harness.mjs <canal|-> [segundos=90] [puertoCDP=9333]
 //   canal "-"  : solo abre la app (sin reproducir); con HEADED=1 queda una ventana para probar a mano.
-// Variables: DIST (carpeta a servir, por defecto dist/), FAIL (0-1: probabilidad de hacer fallar listas de medios, para probar
+// Variables: NET=<kbps>,<latencia ms> (red limitada: ancho de banda compartido por todas las descargas + latencia por petición;
+//   se aplica en el proxy porque Fetch.fulfillRequest se salta Network.emulateNetworkConditions), CPU=<n> (Emulation.setCPUThrottlingRate:
+//   n veces más lenta, p. ej. 4 para una TV modesta), SUMMARY=1 (al final, resumen de atascos). DIST (carpeta a servir, por defecto dist/), FAIL (0-1: probabilidad de hacer fallar listas de medios, para probar
 //   fallos de red), HEADED=1 (ventana visible), EDGE (ruta de msedge.exe), TRACE=0 (sin trazas de listas/segmentos).
 // Trazas por stdout: ST (estado del <video> cada 2 s), FETCH/PL/FPL (listas), XSEG/XERR (segmentos), BK-REQ/BK-RES (respaldo de
 // anuncios), HLSJS-GETS (lo que recibe hls.js: L = emisión, A = anuncio), LEAK, GQL-PBP, REJ, EXC. Se guarda también en run_<canal>.log.
@@ -44,6 +46,14 @@ await new Promise((r) => { ws.onopen = r; });
 let nextId = 0; const pending = {};
 const send = (method, params = {}) => new Promise((r) => { const id = ++nextId; pending[id] = r; ws.send(JSON.stringify({ id, method, params })); });
 const out = [];
+const [NET_KBPS, NET_LAT] = (process.env.NET || '').split(',').map(Number);
+let linkFree = 0;   // instante en que el enlace simulado queda libre (las descargas comparten el ancho de banda)
+async function throttle(bytes) {
+  if (!NET_KBPS) return;
+  const now = Date.now(), start = Math.max(now, linkFree), end = start + bytes * 8 / NET_KBPS;   // kbps = bits/ms
+  linkFree = end;
+  await new Promise((r) => setTimeout(r, Math.max(0, end - now) + (NET_LAT || 0)));
+}
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
 const hdrs = (o) => Object.entries(o).map(([name, value]) => ({ name, value }));
 
@@ -59,6 +69,7 @@ async function proxy(m) {
       headers: Object.fromEntries(Object.entries(q.headers).filter(([k]) => !/^(host|origin|referer|sec-|user-agent|content-length)/i.test(k)))
     });
     const body = Buffer.from(await r.arrayBuffer());
+    if (/ttvnw\.net/.test(q.url)) await throttle(body.length);
     await send('Fetch.fulfillRequest', { requestId, responseCode: r.status, body: body.toString('base64'),
       responseHeaders: hdrs({ ...CORS, 'content-type': r.headers.get('content-type') || 'text/plain' }) });
   } catch (e) { await send('Fetch.failRequest', { requestId, errorReason: 'Failed' }); }
@@ -75,6 +86,7 @@ ws.onmessage = (e) => {
 };
 await send('Runtime.enable');
 await send('Page.enable');
+if (process.env.CPU) await send('Emulation.setCPUThrottlingRate', { rate: +process.env.CPU });
 await send('Fetch.enable', { patterns: [{ urlPattern: '*gql.twitch.tv*' }, { urlPattern: '*ttvnw.net*' }] });
 
 // Código que se inyecta en la página (antes de sus scripts). Va como texto: usar String.fromCharCode(10) en vez de '\n'.
@@ -103,12 +115,31 @@ const inject = `(function () {
       return p;
     };
   }
+  var sum = window.__sum = { waits: 0, stallMs: 0, longest: 0, firstPlay: 0, heights: {}, lat: [], ev: [] }, wAt = 0;
+  document.addEventListener('DOMContentLoaded', function () {
+    var v = document.querySelector('video');
+    v.addEventListener('waiting', function () {
+      if (!sum.firstPlay) return;
+      sum.waits++; wAt = Date.now();
+      var b = v.buffered, ahead = 0; for (var i = 0; i < b.length; i++) if (b.start(i) <= v.currentTime + 0.5 && b.end(i) >= v.currentTime) ahead = b.end(i) - v.currentTime;
+      sum.ev.push({ t: +((Date.now() - t0) / 1000).toFixed(1), ahead: +ahead.toFixed(1), h: v.videoHeight, sinceBk: window.__lastBk ? +((Date.now() - window.__lastBk) / 1000).toFixed(1) : null });
+    });
+    v.addEventListener('playing', function () {
+      if (!sum.firstPlay) sum.firstPlay = Date.now() - t0;
+      if (wAt) { var d = Date.now() - wAt; sum.stallMs += d; if (d > sum.longest) sum.longest = d; wAt = 0; }
+    });
+    setInterval(function () {
+      if (v.paused || !v.videoHeight || !sum.firstPlay) return;
+      sum.heights[v.videoHeight] = (sum.heights[v.videoHeight] || 0) + 1;
+      var sk = v.seekable.length ? v.seekable.end(v.seekable.length - 1) : 0; if (sk) sum.lat.push(sk - v.currentTime);
+    }, 1000);
+  });
   window.__go = function (login) {
     if (window.Adblock) {   // registra lo que recibe hls.js, las peticiones al respaldo y las fugas
       var os = Adblock.start;
       Adblock.start = function (url, ok, fail, opts) {
         var ob = opts.backup, ol = opts.onLeak;
-        opts.backup = function (done) { console.log('BK-REQ', S()); ob(function (c) { console.log('BK-RES', S(), c ? T(c) : 'EMPTY'); done(c); }); };
+        opts.backup = function (done) { window.__lastBk = Date.now(); console.log('BK-REQ', S()); ob(function (c) { console.log('BK-RES', S(), c ? T(c) : 'EMPTY'); done(c); }); };
         opts.onLeak = function () { console.log('LEAK', S()); if (ol) ol(); };
         return os(url, function (H, L) {
           var P = L.pLoader;
@@ -137,5 +168,12 @@ await send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/` });
 await new Promise((r) => setTimeout(r, 3000));
 await send('Runtime.evaluate', { expression: `window.__go(${login === '-' ? 'null' : JSON.stringify(login)})` });
 await new Promise((r) => setTimeout(r, secs * 1000));
+if (process.env.SUMMARY) {
+  const r = await send('Runtime.evaluate', { expression: 'JSON.stringify(window.__sum)', returnByValue: true });
+  const m = JSON.parse(r.result.value), l = m.lat.sort((a, b) => a - b);
+  console.log('SUMMARY ' + JSON.stringify({ login, net: process.env.NET || 'libre', cpu: process.env.CPU || 1, firstPlayMs: m.firstPlay, waits: m.waits,
+    stallS: +(m.stallMs / 1000).toFixed(1), longestS: +(m.longest / 1000).toFixed(1), heights: m.heights,
+    events: m.ev, latMedS: l.length ? +l[l.length >> 1].toFixed(1) : null, latMaxS: l.length ? +l[l.length - 1].toFixed(1) : null }));
+}
 fs.writeFileSync(`run_${login}.log`, out.join('\n'));
 edge.kill(); srv.close(); process.exit();

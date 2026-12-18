@@ -688,6 +688,19 @@ function boot(o = {}) {
     assert.equal(li.config.liveSyncDuration, 7.5, 'tras 60 s sin atascos baja 0,5 s');
     for (let n = 0; n < 12; n++) tick(60000);
     assert.equal(li.config.liveSyncDuration, 4, 'y se queda en el valor base');
+    // colchón: tras un atasco pegado al borde se retrocede dentro del búfer hasta dejar liveSync() s por delante (como mucho cada 12 s)
+    now = 3e12; bufEnd = 100; cv.__p = false; cv.__t = 100; cv.__seeks = 0; reset(); cv.__t = 100; now += 3000;
+    cv.dispatchEvent(new lv.w.Event('waiting')); cv.dispatchEvent(new lv.w.Event('playing'));
+    assert.equal(cv.__seeks, 1, 'un atasco sin vídeo por delante retrocede dentro del búfer');
+    assert.equal(cv.currentTime, 100 - li.config.liveSyncDuration, 'y deja liveSync() s por delante');
+    cv.__t = 100; now += 3000;
+    cv.dispatchEvent(new lv.w.Event('waiting')); cv.dispatchEvent(new lv.w.Event('playing'));
+    assert.equal(cv.__seeks, 1, 'dentro de los 12 s siguientes no vuelve a saltar');
+    now += 13000; cv.__t = 100; bufEnd = 105;
+    cv.dispatchEvent(new lv.w.Event('waiting')); cv.dispatchEvent(new lv.w.Event('playing'));
+    assert.equal(cv.__seeks, 1, 'con vídeo por delante no salta');
+    cv.__t = 100; for (let n = 0; n < 6; n++) tick(61000);   // la calma devuelve el objetivo al valor base para las pruebas siguientes
+    assert.equal(li.config.liveSyncDuration, 4);
     lv.w.localStorage.removeItem('llx');
     delete cv.buffered; lv.w.Date.now = realNow;
   }
