@@ -21,7 +21,7 @@ description: |
   - VODs resume where you left them
   - Content in your TV language; choosing a tab again reloads it
   - Configurable chat (size, width, height, corner, opacity), and a scrollable settings screen
-  - English and Spanish interface
+  - English, Spanish, German, French and Hungarian interface
   - Tries to restore the audio of VOD segments muted by Twitch and to play subscriber-only VODs from public CDN files. Both rely on how Twitch serves videos today and may stop working at any time; the first one can be turned off in Settings
 
   Source: https://github.com/adamff-dev/twitch-lite-webos

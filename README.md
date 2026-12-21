@@ -1,6 +1,6 @@
 # Twitch Lite for webOS
 
-A lightweight Twitch client for LG webOS TVs. No frameworks: a single `index.html` of about 130 KB, native `<video>` for HLS (with hls.js loaded on demand for ad blocking and muted VODs), and a chat built for modest hardware.
+A lightweight Twitch client for LG webOS TVs. No frameworks: a single `index.html` of about 150 KB, native `<video>` for HLS (with hls.js loaded on demand for ad blocking and muted VODs), and a chat built for modest hardware.
 
 ![Twitch Lite home screen on an LG webOS TV](docs/screenshot-home.png)
 
@@ -11,8 +11,8 @@ A lightweight Twitch client for LG webOS TVs. No frameworks: a single `index.htm
 Twitch Lite lets you watch Twitch on an LG TV without the heavy official app, and it stays smooth even on entry-level sets.
 
 **Find something to watch**
-- **Home** shows the most-watched live streams, **Categories** lets you browse by game, and **Search** finds any channel.
-- Content is shown in your TV's language (you can switch it to everything in the settings), and the interface is in English or Spanish.
+- **Home** shows the most-watched live streams, **Categories** lets you browse by game, and **Search** finds channels and categories and keeps your recent searches.
+- Content is shown in your TV's language (you can switch it to everything in the settings), and the interface is in English, Spanish, German, French or Hungarian.
 - Number keys on the remote jump straight to each tab. **Entering a tab always reloads it** (OK on the tab, its number key, or Back to Home), whether you had opened it before or not, so you always get fresh content. Going back from a **live stream** reloads the list you came from (Following, Home or a category), keeping the focus on the same position. Going back out of a VOD, a channel or a category brings back the previous list as you left it.
 
 **Watch live streams and past broadcasts**
@@ -40,17 +40,17 @@ Twitch Lite lets you watch Twitch on an LG TV without the heavy official app, an
 
 ## Install
 
-1. Download `com.twitchlite.app_1.2.0_all.ipk` from the [latest release](https://github.com/adamff-dev/twitch-lite-webos/releases/latest).
+1. Download `com.twitchlite.app_1.3.0_all.ipk` from the [latest release](https://github.com/adamff-dev/twitch-lite-webos/releases/latest).
 2. On your TV, install the **Developer Mode** app from the LG Content Store and turn Developer Mode on.
 3. Install the [webOS TV CLI (ares)](https://webostv.developer.lge.com/develop/tools/cli-installation) and connect to your TV:
 
 ```sh
 ares-setup-device                                              # add the TV once (IP, passphrase from Developer Mode)
-ares-install -d <tv> com.twitchlite.app_1.2.0_all.ipk
+ares-install -d <tv> com.twitchlite.app_1.3.0_all.ipk
 ares-launch  -d <tv> com.twitchlite.app
 ```
 
-To build from source instead: `npm install && npm run package`, which creates `out/com.twitchlite.app_1.2.0_all.ipk`.
+To build from source instead: `npm install && npm run package`, which creates `out/com.twitchlite.app_1.3.0_all.ipk`.
 
 ## Login with Twitch (QR)
 
@@ -79,11 +79,11 @@ hls.js is shipped separately in `app/js/hls.light.min.js`; the build copies it t
 
 ## Language
 
-The interface is available in **English** and **Spanish**. It follows the TV's system language (Spanish if it starts with `es`, English otherwise). There is no language switch: if you change the TV language while the app is open, the interface updates by itself.
+The interface is available in **English**, **Spanish**, **German**, **French** and **Hungarian**. It follows the TV's system language, with English for any other one. There is no language switch: if you change the TV language while the app is open, the interface updates by itself.
 
 **Content from your country.** Home, and the live streams of a category, show channels that broadcast in your system language (for example Spanish for `es-ES`, Portuguese for `pt-BR`). It uses Twitch's broadcaster-language filter, which works on the language the streamer sets, not on their country. If nobody is live in that language, Home shows everything. The category list is not filtered, because Twitch does not offer that filter for categories. Languages Twitch has no filter for (for example Hebrew) show everything. To turn the filter off, see **Settings > Content from my country > Everything**.
 
-Translations live in `app/js/i18n.js`. To add a language, copy the `en` block and translate it.
+Translations live in `app/locales/`. To add a language, copy `en.json`, translate it and add its code to `supported` in `app/js/i18n.js`.
 
 ## Screens
 
@@ -93,7 +93,7 @@ Translations live in `app/js/i18n.js`. To add a language, copy the `en` block an
 | Categories | Categories, then their live streams (filtered by your language) |
 | Following | Live streams from the channels you follow (requires sign-in) |
 | Videos | Your followed channels, then their past broadcasts (VODs). A channel that is live appears first |
-| Search | Channels (live ones first), then their videos |
+| Search | Recent searches, matching categories and channels (live ones first), then their videos |
 | Sign in / account | QR sign-in, or sign out |
 
 ## Remote control
@@ -222,7 +222,7 @@ The app targets webOS 4 and later (Chromium 53), so the code avoids `async/await
 - `app/js/settings.js`: settings (Green button)
 - `app/js/credits.js`: credits screen (Settings > Credits), with the donation QR from `CONFIG.CREDITS` in `app/js/config.js`
 - `app/js/login.js`, `player.js`, `app.js`: sign-in screen, player, views and remote control
-- `app/js/i18n.js`: translations (English and Spanish)
+- `app/js/i18n.js`: loads the translations in `app/locales/`
 - `tools/build.mjs`: inlines CSS and JS, minifies lightly and generates the icons
 
 ## Contribution
