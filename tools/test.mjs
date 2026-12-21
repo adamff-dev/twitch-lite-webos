@@ -134,7 +134,7 @@ function net(o = {}) {
       if (url.endsWith('/set/global')) return res({ default_sets: [3], sets: { 3: { emoticons: [{ id: 12, name: 'ffzG' }] } } });
       return res({ room: { set: 5 }, sets: { 5: { emoticons: [{ id: 11, name: 'ffzE' }, { id: 13, name: 'ffzH', hidden: true }] } } });
     }
-    if (url.startsWith('https://usher.ttvnw.net')) return res(null, o.usher ?? 200, MASTER);
+    if (url.startsWith('https://usher.ttvnw.net')) return res(null, o.usher ?? 200, o.master ?? MASTER);
     if (url.startsWith('https://video-weaver.example')) return res(null, 200, o.media ?? '#EXTM3U\n');   // lista de medios de una calidad
     if (url.endsWith('/oauth2/device')) return res({ device_code: 'dc', user_code: 'ABCD1234', verification_uri: devUri, expires_in: 60, interval: 0.01 });
     if (url.endsWith('/oauth2/token')) {
@@ -259,6 +259,12 @@ function boot(o = {}) {
   const { w } = t;
   const q = J(w.Api.parseMaster(MASTER));
   assert.deepEqual(q.map((x) => x.name), ['1080p60 (source)', '720p60']);
+  // nombre repetido en HEVC y H.264: queda la H.264 (en el mismo sitio), venga antes o después; la HEVC sin pareja sigue
+  const variant = (name, codecs) => `#EXT-X-MEDIA:TYPE=VIDEO,NAME="${name}"\n#EXT-X-STREAM-INF:BANDWIDTH=1,CODECS="${codecs}"\nhttps://x/${name}-${codecs.slice(0, 4)}.m3u8\n`;
+  const dup = J(w.Api.parseMaster('#EXTM3U\n' + variant('1440p60', 'hvc1.1') + variant('1080p60', 'hvc1.1') + variant('1080p60', 'avc1.64') +
+    variant('720p60', 'avc1.4D') + variant('720p60', 'av01.0')));
+  assert.deepEqual(dup.map((x) => [x.url.slice(10, -5), x.hevc, !!x.hevcTwin]),
+    [['1440p60-hvc1', true, false], ['1080p60-avc1', false, true], ['720p60-avc1', false, true]]);
 
   let r = await w.Api.playback({ type: 'stream', login: 'Foo' });
   assert.match(r.master, /^https:\/\/usher\.ttvnw\.net\/api\/channel\/hls\/Foo\.m3u8\?player=twitchweb&token=%7B%22l%22%3A1%7D&sig=sg&/);
@@ -565,6 +571,46 @@ function boot(o = {}) {
     } finally { m.w.Date.now = realNow; }
   }
   ok('bloqueo de anuncios: mid-roll sustituido por la lista de respaldo, con salida segura si falla');
+
+  // canal con HEVC: Auto da a hls.js una maestra con solo las variantes de vídeo H.264 (sigue adaptativo)
+  {
+    const inf = (name, codecs, bw, res) => `#EXT-X-MEDIA:TYPE=VIDEO,NAME="${name}"\n#EXT-X-STREAM-INF:BANDWIDTH=${bw}${res ? ',RESOLUTION=' + res : ''},CODECS="${codecs}"\nhttps://video-weaver.example/${name}-${codecs.slice(0, 4)}.m3u8\n`;
+    const av = 'avc1.64002A,mp4a.40.2', hv = 'hvc1.1.6.L153.B0,mp4a.40.2';
+    const full = '#EXTM3U\n' + inf('1440p60', hv, 9000000, '2560x1440') + inf('1080p60', hv, 6000000, '1920x1080') + inf('1080p60', av, 8000000, '1920x1080') +
+      inf('720p60', av, 3000000, '1280x720') + inf('audio_only', 'mp4a.40.2', 160000, '');
+    const onlyHevcFirst = '#EXTM3U\n' + inf('audio_only', 'mp4a.40.2', 160000, '') + inf('1440p60', hv, 9000000, '2560x1440') + inf('720p60', av, 3000000, '1280x720');
+    for (const [master, want] of [[full, ['1080p60-avc1', '720p60-avc1']], [onlyHevcFirst, ['720p60-avc1']]]) {
+      const blobs = [], revoked = [];
+      const hi = { handlers: {}, loaded: '', on(e, f) { this.handlers[e] = f; }, attachMedia() {}, loadSource(x) { this.loaded = x; }, destroy() {} };
+      function HevcHls() { return hi; }
+      HevcHls.DefaultConfig = { loader: FakeHls.DefaultConfig.loader }; HevcHls.isSupported = () => true;
+      HevcHls.Events = FakeHls.Events; HevcHls.ErrorTypes = FakeHls.ErrorTypes;
+      const hb = boot({ master, ls: { settings: JSON.stringify({ adblock: 'on' }) }, beforeScripts: (win) => {
+        win.Hls = HevcHls;
+        win.Blob = function (parts) { this.text = parts.join(''); };
+        win.URL.createObjectURL = (b) => 'blob:' + blobs.push(b.text);
+        win.URL.revokeObjectURL = (u) => revoked.push(u);
+      } });
+      hb.w.Player.open({ type: 'stream', login: 'foo', name: 'Foo' }, () => {});
+      await hb.until(() => hi.loaded, 'hls.js con HEVC en Auto');
+      assert.equal(hi.loaded, 'blob:1');
+      assert.deepEqual([...blobs[0].matchAll(/example\/(.+)\.m3u8/g)].map((x) => x[1]), want);
+      assert.match(blobs[0], /BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1\.64002A,mp4a\.40\.2"/);
+      hi.handlers.manifest();
+      assert.deepEqual(revoked, ['blob:1']);
+      // la calidad HEVC elegida a mano sigue yendo con su maestra de una sola variante
+      hi.loaded = '';
+      hb.key(hb.K.up); hb.goBtn('quality'); hb.key(hb.K.ok);
+      for (let i = 0; i < 6; i++) hb.key(hb.K.up);
+      hb.key(hb.K.down);
+      if (master === onlyHevcFirst) hb.key(hb.K.down);   // tras audio_only
+      hb.key(hb.K.ok);
+      await hb.until(() => hi.loaded, 'calidad 1440p HEVC');
+      assert.deepEqual([...blobs[1].matchAll(/example\/(.+)\.m3u8/g)].map((x) => x[1]), ['1440p60-hvc1']);
+      hb.key(hb.K.back); hb.key(hb.K.back);
+    }
+  }
+  ok('directo con HEVC: Auto adaptativo entre las variantes H.264 y 1440p manual intacto');
 
   // directo con el ajuste activo: se reproduce por hls.js; apagarlo en caliente vuelve al reproductor nativo
   const li = { destroyed: false, loaded: '', attached: false, handlers: {}, config: null,
@@ -1133,6 +1179,12 @@ function boot(o = {}) {
   assert.equal(appFoc().textContent, 'foo', 'abajo entra en el historial');
   key(K.up);
   assert.equal(appFoc(), $('q'), 'arriba vuelve al cuadro');
+  key(K.down); key(K.down);
+  assert.equal(appFoc().textContent, 'Limpiar historial');
+  key(K.down);
+  assert.equal(appFoc(), cards()[0], 'abajo tras el historial llega a los resultados');
+  assert.equal($('qhist').hidden, true);
+  key(53);
   key(K.down); key(K.ok);
   await until(() => $('qhist').hidden, 'la lista se oculta al elegir');
   assert.equal($('q').value, 'foo', 'OK en una entrada la busca');

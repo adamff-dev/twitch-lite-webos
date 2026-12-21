@@ -17,7 +17,7 @@ Twitch Lite lets you watch Twitch on an LG TV without the heavy official app, an
 
 **Watch live streams and past broadcasts**
 - Live streams and videos (VODs) play in the quality you choose, with simple on-screen buttons and Magic Remote support.
-- **1440p (HEVC) quality.** When the channel offers it and you are signed in (Twitch only serves it to signed-in users), 1440p appears in the quality menu. It is HEVC, so with ad blocking on it plays through hls.js using a minimal master playlist that declares the codec; with ad blocking off (and for VODs) the native player is used.
+- **1440p (HEVC) quality.** When the channel offers it and you are signed in (Twitch only serves it to signed-in users), 1440p appears in the quality menu. It is HEVC, so with ad blocking on it plays through hls.js using a minimal master playlist that declares the codec; with ad blocking off (and for VODs) the native player is used. On such channels, *Auto* through hls.js still adapts to your bandwidth, among the H.264 qualities only; if a quality comes in both codecs, the H.264 one is used.
 - A video **picks up where you left it**, even if you started it on your phone or PC.
 - You can skip forward and back in steps that grow the longer you hold the key.
 - If a stream freezes, the app recovers on its own.

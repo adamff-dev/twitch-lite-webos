@@ -191,29 +191,37 @@
     if (on) { adWasMuted = v.muted; adSince = Date.now(); v.muted = true; flash(I18n.t('player.adMuted'), 4000); }
     else v.muted = adWasMuted;
   }
-  // Primera calidad H.264 (las HEVC/AV1 solo se reproducen con el reproductor nativo: hls.js no cambia de códec a mitad).
+  // Vídeo H.264: ni HEVC/AV1 ni solo audio (sin CODECS se supone H.264).
+  function isH264(q) { return !q.hevc && !(q.codecs && q.codecs.indexOf('avc1') < 0); }
+  // Primera calidad H.264 (hls.js no cambia de códec a mitad).
   function firstH264() {
-    for (var i = 1; i < quals.length; i++) if (!quals[i].hevc) return quals[i].url;
+    for (var i = 1; i < quals.length; i++) if (isH264(quals[i])) return quals[i].url;
     return '';
   }
   function hasHevc() {
-    for (var i = 1; i < quals.length; i++) if (quals[i].hevc) return true;
+    for (var i = 1; i < quals.length; i++) if (quals[i].hevc || quals[i].hevcTwin) return true;
     return false;
   }
-  // URL para hls.js: la lista completa (Auto) solo si no trae variantes HEVC; si las trae, la primera H.264.
+  // URL para hls.js. En Auto con variantes HEVC/AV1 se carga la maestra de masterBlob(); la primera H.264 es el respaldo si no se puede.
   function hlsSource() {
     if (!quals[qi]) return '';
     return qi === 0 && hasHevc() ? (firstH264() || quals[0].url) : quals[qi].url;
   }
-  // hls.js solo conoce el códec por la lista maestra: con una lista de medios suelta supone H.264 y falla con HEVC/AV1.
-  // Para esas calidades se le da una lista maestra mínima (blob) que apunta a la lista de medios y declara su CODECS.
-  function masterBlob(q) {
-    if (!q || !q.hevc || !q.codecs || !w.Blob || !w.URL || !URL.createObjectURL) return '';
-    try {
-      var t = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=' + (q.bw || 8000000) + (q.res ? ',RESOLUTION=' + q.res : '') +
-        ',CODECS="' + q.codecs + '"\n' + q.url + '\n';
-      return URL.createObjectURL(new Blob([t], { type: 'application/vnd.apple.mpegurl' }));
-    } catch (e) { return ''; }
+  // Lista maestra propia (blob) para hls.js, cuando la de Twitch no sirve:
+  // - Auto en un canal con variantes HEVC/AV1: solo las de vídeo H.264, para que siga adaptándose sin cambiar de códec.
+  // - Calidad HEVC/AV1: hls.js solo conoce el códec por la maestra (con una lista de medios suelta supone H.264 y falla).
+  function masterBlob() {
+    var q = quals[qi], list = [], t = '#EXTM3U\n', i;
+    if (qi === 0 && hasHevc()) {
+      for (i = 1; i < quals.length; i++) if (isH264(quals[i])) list.push(quals[i]);
+    } else if (q && q.hevc && q.codecs) list = [q];
+    if (!list.length || !w.Blob || !w.URL || !URL.createObjectURL) return '';
+    for (i = 0; i < list.length; i++) {
+      q = list[i];
+      t += '#EXT-X-STREAM-INF:BANDWIDTH=' + (q.bw || 8000000) + (q.res ? ',RESOLUTION=' + q.res : '') +
+        (q.codecs ? ',CODECS="' + q.codecs + '"' : '') + '\n' + q.url + '\n';
+    }
+    try { return URL.createObjectURL(new Blob([t], { type: 'application/vnd.apple.mpegurl' })); } catch (e) { return ''; }
   }
   function adUrl() { return qi > 0 ? quals[qi].url : (quals.length > 1 ? firstH264() || quals[1].url : ''); }
   function adLag() {                                      // segundos que el vídeo va por detrás del borde de la lista
@@ -278,6 +286,7 @@
         maxBufferLength: 30, maxMaxBufferLength: 60, maxBufferSize: 30 * 1000 * 1000
       });
       hls = inst;
+      var blob = masterBlob();
       inst.on(Hls.Events.ERROR, function (ev, data) {
         if (!data || !data.fatal || hls !== inst) return;
         if (++hlsErrs > 2) { hlsFail(); return; }
@@ -286,6 +295,7 @@
         else hlsFail();
       });
       inst.on(Hls.Events.MANIFEST_PARSED, function () {
+        if (blob) { try { URL.revokeObjectURL(blob); } catch (e) {} blob = ''; }
         if (hls !== inst) return;
         hlsErrs = 0;
         if (hlsSource() !== source) { startHls(id); return; }
@@ -293,7 +303,7 @@
         info();
       });
       inst.attachMedia(v);
-      inst.loadSource(source);
+      inst.loadSource(blob || source);
     }, function () {
       hlsStarting = false;
       unmuteFailed = true;
@@ -333,7 +343,7 @@
     function pick(vars) {
       var u = '';
       for (var i = 0; i < vars.length; i++) if (vars[i].name === name && !vars[i].hevc) u = vars[i].url;
-      for (i = 0; !u && i < vars.length; i++) if (!vars[i].hevc) u = vars[i].url;   // sin coincidencia (Auto): la primera que no sea HEVC/AV1
+      for (i = 0; !u && i < vars.length; i++) if (isH264(vars[i])) u = vars[i].url;   // sin coincidencia (Auto): la primera de vídeo H.264
       return u;
     }
     function next() {                                  // último intento fallido: otro tipo de reproductor, mientras quede margen
@@ -466,7 +476,7 @@
       var inst = new Hls(cfg);
       hls = inst;
       adblockHls = true;
-      var blob = masterBlob(quals[qi]);
+      var blob = masterBlob();
       inst.on(Hls.Events.ERROR, function (ev, data) {
         if (!data || !data.fatal || hls !== inst) return;
         if (++hlsErrs > 2) { hlsFail(); return; }

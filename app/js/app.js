@@ -124,6 +124,7 @@
     if (histInHist(foc)) {                                // historial de búsquedas
       var hs = Array.prototype.slice.call(qhist.children), hk = hs.indexOf(foc);
       if (dir === 'down' && hk < hs.length - 1) setFocus(hs[hk + 1]);
+      else if (dir === 'down' && n) focusIdx(Math.min(view.focus, n - 1));   // tras la última entrada: a los resultados
       else if (dir === 'up') setFocus(hk > 0 ? hs[hk - 1] : qin);
       return;
     }

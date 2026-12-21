@@ -269,7 +269,8 @@
   }
 
   // Parsea el master playlist HLS -> [{name, url}] (de mejor a peor calidad). Si Twitch sirve varios códecs por calidad
-  // (p.ej. 1440p60 en HEVC y en H.264) solo se conserva la primera lista de cada nombre.
+  // (p.ej. 1080p60 en HEVC y en H.264) se conserva una por nombre, la H.264 si la hay; hevcTwin recuerda que la maestra
+  // traía además una HEVC/AV1 (el reproductor no puede dar esa maestra a hls.js).
   function parseMaster(text) {
     var out = [], seen = {}, name = null, info = null, lines = text.split(/\r?\n/);
     for (var i = 0; i < lines.length; i++) {
@@ -282,7 +283,11 @@
       }
       else if (l.charAt(0) !== '#' && /^https?:/.test(l)) {
         var n = name || ('Calidad ' + (out.length + 1));
-        if (!seen[n]) { seen[n] = 1; out.push({ name: n, url: l, hevc: !!(info && info.hevc), codecs: info ? info.codecs : '', bw: info ? info.bw : '', res: info ? info.res : '' }); }
+        var q = { name: n, url: l, hevc: !!(info && info.hevc), codecs: info ? info.codecs : '', bw: info ? info.bw : '', res: info ? info.res : '' };
+        var at = seen[n] - 1, old = out[at];
+        if (!old) { seen[n] = out.push(q); }
+        else if (old.hevc && !q.hevc) { q.hevcTwin = true; out[at] = q; }
+        else if (!old.hevc && q.hevc) old.hevcTwin = true;
         name = null; info = null;
       }
     }
