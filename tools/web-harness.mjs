@@ -87,7 +87,7 @@ ws.onmessage = (e) => {
 await send('Runtime.enable');
 await send('Page.enable');
 if (process.env.CPU) await send('Emulation.setCPUThrottlingRate', { rate: +process.env.CPU });
-await send('Fetch.enable', { patterns: [{ urlPattern: '*gql.twitch.tv*' }, { urlPattern: '*ttvnw.net*' }] });
+await send('Fetch.enable', { patterns: [{ urlPattern: '*gql.twitch.tv*' }, { urlPattern: '*ttvnw.net*' }, { urlPattern: '*cloudfront.net*' }] });   // cloudfront: grabaciones (VOD)
 
 // Código que se inyecta en la página (antes de sus scripts). Va como texto: usar String.fromCharCode(10) en vez de '\n'.
 const trace = process.env.TRACE !== '0';
