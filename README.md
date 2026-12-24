@@ -40,17 +40,17 @@ Twitch Lite lets you watch Twitch on an LG TV without the heavy official app, an
 
 ## Install
 
-1. Download `com.twitchlite.app_1.3.0_all.ipk` from the [latest release](https://github.com/adamff-dev/twitch-lite-webos/releases/latest).
+1. Download `com.twitchlite.app_1.4.0_all.ipk` from the [latest release](https://github.com/adamff-dev/twitch-lite-webos/releases/latest).
 2. On your TV, install the **Developer Mode** app from the LG Content Store and turn Developer Mode on.
 3. Install the [webOS TV CLI (ares)](https://webostv.developer.lge.com/develop/tools/cli-installation) and connect to your TV:
 
 ```sh
 ares-setup-device                                              # add the TV once (IP, passphrase from Developer Mode)
-ares-install -d <tv> com.twitchlite.app_1.3.0_all.ipk
+ares-install -d <tv> com.twitchlite.app_1.4.0_all.ipk
 ares-launch  -d <tv> com.twitchlite.app
 ```
 
-To build from source instead: `npm install && npm run package`, which creates `out/com.twitchlite.app_1.3.0_all.ipk`.
+To build from source instead: `npm install && npm run package`, which creates `out/com.twitchlite.app_1.4.0_all.ipk`.
 
 ## Login with Twitch (QR)
 
