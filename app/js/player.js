@@ -183,8 +183,13 @@
   // Seguros para no dejar el audio mudo por error: tope de AD_MAX_MS seguidos y se suelta tras AD_FAILS lecturas fallidas.
   var adT = 0, adOn = false, adWasMuted = false, adSince = 0, adFails = 0, adBlock = false;
   var AD_MAX_MS = 180000, AD_FAILS = 3;
-  var adblockHls = false, adLeakAt = 0, backupVars = null, backupAt = 0, backupT = 0, backupP = null, backupPT = 0;
-  var BACKUP_TTL = 240000, BACKUP_WARM = 150000;
+  var adblockHls = false, adLeakAt = 0, adHoldAt = 0, bkS = {}, backupT = 0;
+  var rec = null, recAt = 0, recOn = false, recSince = 0, REC_TTL = 300000, REC_RETRY = 60000;   // grabación en curso (ver switchRecording)
+  var REC_SYNC = 12, REC_COOLDOWN = 15000, recLeftAt = 0, REC_MIN = 10000;   // segundos tras el final (segmentos de 10 s); espera antes de volver a entrar
+  var userPaused = false;   // pausa pedida por el usuario (v.paused también es true mientras carga un flujo nuevo)
+  var hevcAdQi = 0;   // calidad HEVC elegida antes de pasar temporalmente a H.264 por un anuncio (0: ninguna)
+  var openedAt = 0, PREROLL_MS = 15000;   // el anuncio de arranque (casi en cada apertura) se bloquea sin aviso
+  var BACKUP_WARM = 8000, AD_HOLD_MS = 12000;
   function setAd(on) {
     if (on === adOn) return;
     adOn = on;
@@ -209,10 +214,12 @@
   }
   // Lista maestra propia (blob) para hls.js, cuando la de Twitch no sirve:
   // - Auto en un canal con variantes HEVC/AV1: solo las de vídeo H.264, para que siga adaptándose sin cambiar de códec.
+  // - Auto en directo con bloqueo de anuncios: pedir la maestra de Twitch abre otra sesión, con su propio anuncio, distinta de la
+  //   que vigila adTick (adUrl); con las variantes que ya se tienen, lo reproducido y lo vigilado son la misma.
   // - Calidad HEVC/AV1: hls.js solo conoce el códec por la maestra (con una lista de medios suelta supone H.264 y falla).
   function masterBlob() {
     var q = quals[qi], list = [], t = '#EXTM3U\n', i;
-    if (qi === 0 && hasHevc()) {
+    if (qi === 0 && (hasHevc() || (!isVod && Settings.get('adblock') === 'on'))) {
       for (i = 1; i < quals.length; i++) if (isH264(quals[i])) list.push(quals[i]);
     } else if (q && q.hevc && q.codecs) list = [q];
     if (!list.length || !w.Blob || !w.URL || !URL.createObjectURL) return '';
@@ -224,6 +231,72 @@
     try { return URL.createObjectURL(new Blob([t], { type: 'application/vnd.apple.mpegurl' })); } catch (e) { return ''; }
   }
   function adUrl() { return qi > 0 ? quals[qi].url : (quals.length > 1 ? firstH264() || quals[1].url : ''); }
+  function bestH264Index() {
+    var best = 0, bw = -1;
+    for (var i = 1; i < quals.length; i++) if (isH264(quals[i])) {
+      var b = parseInt(quals[i].bw, 10) || 0;
+      if (b > bw) { bw = b; best = i; }
+    }
+    return best;
+  }
+  // HEVC/AV1 a 1440p no puede mezclarse con el respaldo H.264 en el mismo SourceBuffer: si empieza un anuncio se pasa temporalmente
+  // a la mejor calidad H.264 (donde sí funciona el respaldo) y adTick vuelve a la calidad HEVC original cuando la lista ya está limpia.
+  function switchHevcAd() {
+    if (!adblockHls || isVod || userPaused || !quals[qi] || !quals[qi].hevc) return false;   // en pausa no: reanudaría solo
+    var hi = bestH264Index();
+    if (!hi) return false;
+    if (!hevcAdQi) hevcAdQi = qi;
+    qi = hi;
+    play();
+    return true;
+  }
+  // Ningún respaldo limpio: se pasa a la grabación en curso del mismo directo (sin anuncios, unos segundos por detrás) y adTick
+  // vuelve al directo cuando su lista queda limpia. No todos los canales la publican.
+  function recUrl() {
+    var name = quals[qi] ? quals[qi].name : '', best = '', bw = -1, i;
+    for (i = 0; rec && i < rec.length; i++) {
+      if (!isH264(rec[i])) continue;
+      if (rec[i].name === name) return rec[i].url;
+      var b = parseInt(rec[i].bw, 10) || 0;
+      if (b > bw) { bw = b; best = rec[i].url; }
+    }
+    return best;
+  }
+  function loadRecording() {
+    if (isVod || !item || Date.now() - recAt < (rec ? REC_TTL : REC_RETRY)) return;
+    var login = item.login;
+    recAt = Date.now();
+    Api.recording(login).then(function (vars) { if (item && item.login === login) rec = vars; }, function () {});
+  }
+  function switchRecording() {
+    var url = recUrl(), id = loadId, Hls = w.Hls;
+    if (!isOpen || !adblockHls || isVod || userPaused || !url || !Hls || Date.now() - recLeftAt < REC_COOLDOWN) return false;
+    stopHls();
+    stopMedia();
+    recOn = true; recSince = Date.now(); adFails = 0; setAd(false);
+    var inst = new Hls({ enableWorker: true, liveSyncDuration: REC_SYNC, maxBufferLength: 30, maxBufferSize: 30 * 1000 * 1000 });
+    hls = inst;
+    inst.on(Hls.Events.ERROR, function (ev, data) {
+      if (!data || !data.fatal || hls !== inst) return;
+      rec = null; recAt = Date.now();                  // no sirve: de vuelta al directo y no se reintenta enseguida
+      if (!userPaused) leaveRecording(true);           // en pausa no: arrancaría solo
+    });
+    inst.on(Hls.Events.MANIFEST_PARSED, function () {
+      if (hls !== inst || id !== loadId || userPaused) return;
+      var p = v.play(); if (p && p.catch) p.catch(function () {});
+    });
+    inst.attachMedia(v);
+    inst.loadSource(url);
+    if (Date.now() - openedAt >= PREROLL_MS) flash(I18n.t('player.adblockOn'), 3000);
+    return true;
+  }
+  function leaveRecording(failed) {
+    recOn = false; recLeftAt = Date.now();
+    if (hevcAdQi && !failed) { qi = hevcAdQi; hevcAdQi = 0; }
+    stopHls();
+    stopMedia();
+    play();
+  }
   function adLag() {                                      // segundos que el vídeo va por detrás del borde de la lista
     try { var r = v.seekable; if (r && r.length) return Math.max(0, r.end(r.length - 1) - v.currentTime); } catch (e) {}
     return 8;
@@ -232,16 +305,28 @@
     var u = adUrl(), id = loadId;
     if (!isOpen || isVod || !u || v.paused) return;
     Api.text(u).then(function (t) {
-      if (id !== loadId || !isOpen) return;
+      if (id !== loadId || !isOpen || userPaused) return;
       adFails = 0;
+      if (recOn) {
+        if (w.Adblock && ((Date.now() - recSince >= REC_MIN && !Adblock.needsBackup(t) && !Adblock.onlyAds(t)) || Date.now() - recSince > AD_MAX_MS)) leaveRecording();
+        return;
+      }
+      if (hevcAdQi && w.Adblock && !Adblock.needsBackup(t) && !Adblock.onlyAds(t)) {
+        var back = hevcAdQi; hevcAdQi = 0; qi = back;
+        play();                                               // el anuncio acabó: vuelve a la calidad HEVC elegida
+        return;
+      }
       if (adblockHls && w.Adblock) t = Adblock.lowLatency(t);   // la lista tal como la ve hls.js (con la precarga): mismo borde que seekable
       var ad = Ads.playingAd(t, adLag(), AD_LEAD, AD_TAIL);
       if (adblockHls) ad = ad && Date.now() - adLeakAt < 10000;   // bloqueando: solo se silencia si un anuncio se cuela
       if (!ad) adBlock = false;
       else if (adOn && Date.now() - adSince > AD_MAX_MS) { adBlock = true; ad = false; }   // un anuncio no dura tanto: algo va mal
       setAd(ad && !adBlock);
-    }, function () {
-      if (id === loadId && ++adFails >= AD_FAILS) setAd(false);                // sin poder leer la lista no se sigue en mudo
+    }, function (e) {
+      if (id !== loadId || ++adFails < AD_FAILS) return;
+      setAd(false);                                        // sin poder leer la lista no se sigue en mudo
+      // en la grabación solo se recarga si la lista del directo ya no existe (no se sabría cuándo volver); un corte de red se aguanta
+      if (recOn && !userPaused && /^HTTP 4/.test(e && e.message)) load();
     });
   }
   function startAds() { if (!isVod && !adT) { adT = setInterval(adTick, ADS_EVERY); adTick(); } }     // primera lectura ya: un pre-roll no se cuela
@@ -262,6 +347,7 @@
     keepPosition();
     var wasAdblock = adblockHls;
     stopHls();
+    if (hevcAdQi) { qi = hevcAdQi; hevcAdQi = 0; }
     flash(I18n.t(wasAdblock ? 'player.adblockFailed' : 'player.unmuteFailed'), 4000);
     play();
   }
@@ -314,7 +400,7 @@
   }
 
   // Lista de medios del mismo canal con el tipo de reproductor 'picture-by-picture', que Twitch sirve sin anuncios (a menor
-  // calidad). Se usa solo mientras la lista normal trae únicamente anuncio. Cualquier fallo devuelve '' (el anuncio suena).
+  // calidad). Se usa solo mientras la lista normal trae anuncios.
   // Lista de respaldo: hls.js espera esta respuesta para refrescar la lista, así que el total tiene tope (~5 s). Solo se repite un
   // fallo rápido (corte de red puntual), nunca un tiempo agotado.
   function textRetry(u, t0) {
@@ -327,68 +413,71 @@
       return new Promise(function (ok) { setTimeout(ok, 250); }).then(function () { return textRetry(u, t0); });
     });
   }
-  // Si la lista de respaldo trae anuncio (en la TV, con sesión iniciada, a veces 'picture-by-picture' también lo sirve) o falla, se
-  // prueba con un token nuevo del mismo tipo y luego con los demás (BACKUP_BUDGET ms como mucho). El que funciona queda como preferido.
-  var BACKUP_TYPES = ['picture-by-picture', 'popout', 'embed', 'proper'], bkTi = 0, BACKUP_BUDGET = 6000;
+  // Cada sesión nueva (token + lista maestra) trae su propio anuncio de inicio (~26 s) y después queda limpia. Por eso las
+  // sesiones de respaldo se abren con el directo, se conservan aunque traigan anuncio (pedir otra volvería a empezarlo) y se
+  // leen cada BACKUP_WARM para que ese anuncio ya haya pasado cuando haga falta. Solo se desecha la que falla.
+  // 'tipo@plataforma' = vista previa pedida con la sesión iniciada (solo con la app de TV); el resto, anónimas.
+  var SIGNED_BACKUPS = ['autoplay@android', 'picture-by-picture@web'], ANON_BACKUPS = ['embed', 'popout', 'picture-by-picture', 'autoplay'];
+  var BACKUP_TYPES = ANON_BACKUPS, bkTi = 0, BACKUP_BUDGET = 4000;
   function cleanList(t) {
     return typeof t === 'string' && t.indexOf('#EXTINF:') >= 0 && !(w.Adblock && (Adblock.needsBackup(t) || Adblock.onlyAds(t)));
   }
+  function session(ti) {
+    var s = bkS[ti];
+    if (s) return s;
+    var type = BACKUP_TYPES[ti].split('@');
+    s = bkS[ti] = Api.playback(item, type[0], false, type[1]).then(function (r) {
+      // sin variantes (fallo al pedir la maestra) no es una sesión: se rechaza para volver a pedirla
+      if (!r.variants.length) throw new Error('sin variantes');
+      return r.variants;
+    });
+    // un tipo que Twitch rechaza no se vuelve a pedir enseguida
+    s.then(null, function () { setTimeout(function () { if (bkS[ti] === s) delete bkS[ti]; }, BACKUP_WARM * 2); });
+    return s;
+  }
+  // Lista de medios de la sesión ti (la misma calidad que se está viendo o, si no la tiene, la primera H.264).
+  function backupList(ti) {
+    var name = quals[qi] ? quals[qi].name : '', s = session(ti);
+    return s.then(function (vars) {
+      var u = '', i;
+      for (i = 0; i < vars.length; i++) if (vars[i].name === name && !vars[i].hevc) u = vars[i].url;
+      for (i = 0; !u && i < vars.length; i++) if (isH264(vars[i])) u = vars[i].url;
+      if (!u) throw new Error('sin variantes');
+      return textRetry(u);
+    }).then(null, function (e) {
+      // solo se desecha si la URL ya no sirve: un corte de red no debe reiniciar el anuncio de la sesión
+      if (/^HTTP 4/.test(e && e.message) && bkS[ti] === s) delete bkS[ti];
+      throw e;
+    });
+  }
   function adBackup(done) {
     backupUsedAt = Date.now();
-    var id = loadId, name = quals[qi] ? quals[qi].name : '', t0 = Date.now(), tried = 0, over = false, dl = 0;
-    // hls.js espera este callback para refrescar la lista: tope duro para toda la cadena (un intento suelto puede tardar >20 s)
-    var finish = done;
-    done = function (t) { if (over) return; over = true; clearTimeout(dl); finish(t); };
-    dl = setTimeout(function () { done(''); }, BACKUP_BUDGET);
-    function pick(vars) {
-      var u = '';
-      for (var i = 0; i < vars.length; i++) if (vars[i].name === name && !vars[i].hevc) u = vars[i].url;
-      for (i = 0; !u && i < vars.length; i++) if (isH264(vars[i])) u = vars[i].url;   // sin coincidencia (Auto): la primera de vídeo H.264
-      return u;
+    var id = loadId, over = false, rest = false, left = BACKUP_TYPES.length, ot = 0;
+    // hls.js espera este callback para refrescar la lista: tope duro (un intento suelto puede tardar >20 s)
+    var dl = setTimeout(function () { finish(''); }, BACKUP_BUDGET);
+    function finish(t) { if (over) return; over = true; clearTimeout(dl); clearTimeout(ot); done(id === loadId ? t : ''); }
+    function check(ti, fail) {
+      backupList(ti).then(function (t) {
+        if (over || id !== loadId) return;
+        if (cleanList(t)) { bkTi = ti; finish(t); } else fail();
+      }, fail);
     }
-    function next() {                                  // último intento fallido: otro tipo de reproductor, mientras quede margen
-      // 1.º reintento: el mismo tipo con token nuevo (en la TV, el que se pidió a la vez que el del directo traía anuncio y el de
-      // unos segundos después no); después, los demás tipos
-      if (id !== loadId || ++tried > BACKUP_TYPES.length || Date.now() - t0 > BACKUP_BUDGET) { done(''); return; }
-      var ti = (bkTi + tried - 1) % BACKUP_TYPES.length;
-      backupVars = null; backupP = null;                   // token nuevo
-      attempt(ti);
+    function miss() { if (--left === 0) finish(''); }
+    // primero la que venía sirviendo (no saltar entre sesiones); si no está limpia o tarda, las demás a la vez
+    var first = bkTi;
+    function others() {
+      if (rest || over || id !== loadId) return;
+      rest = true;
+      BACKUP_TYPES.forEach(function (type, ti) { if (ti !== first) check(ti, miss); });
     }
-    function attempt(ti) {
-      var cached = ti === bkTi && backupVars && Date.now() - backupAt < BACKUP_TTL;
-      (cached ? Promise.resolve(backupVars) : fetchBackup(ti)).then(function (vars) {
-        var u = pick(vars);
-        if (!u) { next(); return; }
-        // un fallo de red puntual no puede dejar pasar el anuncio: se reintenta (si sigue fallando, la próxima vez pide token nuevo)
-        textRetry(u).then(function (t) {
-          if (id !== loadId) { done(''); return; }
-          if (cleanList(t)) { if (ti !== bkTi) { bkTi = ti; backupVars = vars; backupAt = Date.now(); } done(t); }
-          else next();
-        }, function () { if (ti === bkTi) backupVars = null; next(); });
-      }, function () { next(); });
-    }
-    attempt(bkTi);
+    ot = setTimeout(others, 1000);
+    check(first, function () { miss(); others(); });
   }
-  function fetchBackup(ti) {
-    if (ti === undefined) ti = bkTi;
-    if (backupP && backupPT === ti) return backupP;      // una sola petición a la vez
-    var id = loadId;
-    function end() { if (id === loadId) backupP = null; }
-    backupPT = ti;
-    var p = backupP = Api.playback(item, BACKUP_TYPES[ti]).then(function (r) {
-      if (backupP === p) end();
-      if (id === loadId && ti === bkTi) { backupVars = r.variants; backupAt = Date.now(); }
-      return r.variants;
-    }, function (e) { if (backupP === p) end(); throw e; });
-    return p;
-  }
-  // El token y la lista maestra del respaldo se piden con antelación (y se renuevan): así, cuando llega un anuncio, solo falta
-  // pedir la lista de medios y el vídeo no se queda sin datos esperándolos.
   function warmBackup() {
-    if (!adblockHls || isVod || (quals[qi] && quals[qi].hevc)) return;   // el respaldo es H.264: no encaja en un flujo HEVC
+    if (!adblockHls || isVod) return;
     if (!backupT) backupT = setInterval(warmBackup, BACKUP_WARM);
-    if (backupVars && Date.now() - backupAt < BACKUP_WARM) return;
-    fetchBackup().then(function () {}, function () {});
+    loadRecording();
+    BACKUP_TYPES.forEach(function (type, ti) { backupList(ti).then(null, function () {}); });
   }
 
   // Objetivo de latencia (s tras el final de la lista) del directo actual.
@@ -409,6 +498,7 @@
   function liveStalled() {
     var now = Date.now();
     if (!hls || !adblockHls || isVod || v.paused || v.seeking || document.hidden) return;
+    if (adHoldAt && now - adHoldAt < AD_HOLD_MS) return;               // retenido a propósito mientras dura el anuncio
     if (now - liveStartAt < LIVE_GRACE_MS || now - backupUsedAt < 20000) return;
     if (now - lastSeekAt < 2000 || now - liveAdjAt < 10000) return;   // un salto propio, o el mismo bache de red (waiting-playing-waiting) ya contado
     setExtra(liveExtra + 1);
@@ -421,6 +511,7 @@
   function liveCushion() {
     var now = Date.now();
     if (!hls || !adblockHls || isVod || v.paused || v.seeking || document.hidden) return;
+    if (adHoldAt && now - adHoldAt < AD_HOLD_MS) return;            // retenido a propósito mientras dura el anuncio
     if (now - cushionAt < CUSHION_GAP || now - lastSeekAt < 2000 || now - backupUsedAt < 20000) return;   // (tras un cambio de anuncio no: ahí hay huecos, no borde)
     try {
       var b = v.buffered, t = v.currentTime, from = -1, end = -1;
@@ -452,7 +543,6 @@
     liveExtra = isFinite(saved) ? Math.min(LIVE_EXTRA_MAX, Math.max(LIVE_EXTRA_MIN, saved)) : 0;
     liveStartAt = liveAdjAt = Date.now();
     applySync();
-    flash(I18n.t('player.adblockOn'), 3000);
     w.Adblock.start(source, function (Hls, L) {
       if (!isOpen || id !== loadId || !hlsStarting) { hlsStarting = false; return; }
       hlsStarting = false;
@@ -504,7 +594,17 @@
       play();                                           // sin hls.js: reproductor nativo con la lista original
       flash(I18n.t('player.adblockFailed'), 4000);
     }, {
-      backup: (quals[qi] && quals[qi].hevc) ? null : adBackup,   // el respaldo no sirve HEVC
+      backup: (quals[qi] && quals[qi].hevc) ? null : adBackup,   // el respaldo no sirve HEVC: se cambia a H.264 (ver switchHevcAd)
+      onAd: switchHevcAd,
+      onNoBackup: switchRecording,
+      onBlock: function () {
+        if (!isOpen || id !== loadId || !adblockHls || Date.now() - openedAt < PREROLL_MS) return;
+        flash(I18n.t('player.adblockOn'), 3000);
+      },
+      onHold: function () {
+        if (!isOpen || id !== loadId) return;
+        adHoldAt = Date.now();
+      },
       onLeak: function () { adLeakAt = Date.now(); },
       onSegDur: function (dur) {
         liveBase = Math.max(LIVE_SYNC_MIN, dur + 2);
@@ -530,7 +630,7 @@
     var nativeOnly = !!(quals[qi] && quals[qi].hevc) && !useAdblock;   // HEVC/AV1 (1440p...) sin bloqueo de anuncios: reproductor nativo (hls.js no se usa en VOD)
     if (nativeOnly && (hls || hlsStarting)) { keepPosition(); stopHls(); stopMedia(); }
     if (adblockHls && !useAdblock) stopHls();           // el ajuste se apagó (o hls.js falló): vuelve al reproductor nativo
-    if (useAdblock) { startAdblockHls(loadId); startAds(); return; }
+    if (useAdblock) { loadRecording(); startAdblockHls(loadId); startAds(); return; }
     if (!nativeOnly && (hls || hlsStarting)) { startHls(loadId); return; }
     v.src = quals[qi].url;
     var p = v.play();
@@ -541,7 +641,7 @@
 
   function load() {
     var id = ++loadId;
-    backupVars = null; backupP = null;
+    hevcAdQi = 0; recOn = false; userPaused = false;
     var fresh = isVod && !resumeAt;                     // VOD recién abierto (no un reintento): ¿por dónde iba?
     say(I18n.t('loading'));
     stop();
@@ -575,7 +675,7 @@
 
   function close() {
     savePos(true);
-    loadId++; isOpen = false; menu = false; resumeAt = 0; clearTimeout(hideT); clearTimeout(toastT); resetSeek();
+    loadId++; isOpen = false; menu = false; resumeAt = 0; hevcAdQi = 0; bkS = {}; rec = null; recOn = false; clearTimeout(hideT); clearTimeout(toastT); resetSeek();
     Points.stop(); Chat.detach(); applyChat(); stopAds(); Notify.stop();
     stop(); say(''); st.hidden = true; toast.hidden = true;
     el.hidden = true; qm.hidden = true; ovl.hidden = true;
@@ -586,7 +686,10 @@
 
   function open(it, cb) {
     item = it; onClose = cb; isOpen = true; retried = false; menu = false; isVod = it.type === 'video';
-    resumeAt = 0; unmuteFailed = false; hlsErrs = 0;
+    resumeAt = 0; unmuteFailed = false; hlsErrs = 0; hevcAdQi = 0;
+    openedAt = Date.now();
+    BACKUP_TYPES = w.Auth && Auth.tvSession() ? SIGNED_BACKUPS.concat(ANON_BACKUPS) : ANON_BACKUPS;
+    bkS = {}; bkTi = 0; adLeakAt = 0; adHoldAt = 0; rec = null; recAt = 0; recOn = false; recLeftAt = 0;      // las sesiones de respaldo son del canal: sobreviven a las recargas
     resetSeek();
     el.hidden = false; qm.hidden = true; st.hidden = true;
     quals = []; qi = 0;
@@ -631,7 +734,7 @@
   }
 
   function togglePause() {
-    if (v.paused) { var p = v.play(); if (p && p.catch) p.catch(function () {}); } else v.pause();
+    if (v.paused) { userPaused = false; var p = v.play(); if (p && p.catch) p.catch(function () {}); } else { userPaused = true; v.pause(); }
   }
 
   // Directos en pausa: el emisor sigue en vivo, así que al reanudar se salta al borde en vivo, no al punto pausado.
@@ -652,7 +755,7 @@
     var edge = gap < LIVE_RELOAD_MS ? liveEdge() : null;
     if (edge !== null) {
       // con hls.js el final de seekable incluye la precarga (aún descargándose): se salta liveSync() s antes, donde ya hay datos
-      if (hls) edge = Math.max(v.currentTime, edge - liveSync());
+      if (hls) edge = Math.max(v.currentTime, edge - (recOn ? REC_SYNC : liveSync()));
       try { v.currentTime = edge; } catch (e) { edge = null; }
     }
     if (edge === null) load();
@@ -678,7 +781,7 @@
     return 0;
   }
   function catchUp() {
-    var end = isOpen && !isVod && hls && !v.paused && !v.seeking ? bufferEnd() : 0, now = Date.now();
+    var end = isOpen && !isVod && hls && !recOn && !v.paused && !v.seeking ? bufferEnd() : 0, now = Date.now();
     if (!end) { catchReset(); return; }
     if (end - v.currentTime > liveSync() + LIVE_DRIFT) {
       if (!farSince) farSince = now;
@@ -696,6 +799,8 @@
     stallT = setTimeout(function () {
       stallT = 0;
       if (!isOpen || isVod || v.paused || document.hidden || !v.getAttribute('src') || v.readyState >= 3) return;
+      // con el anuncio retenido (lista limpia repetida mientras falla el respaldo) se espera a que acabe: recargar perdería la lista
+      if (adHoldAt && Date.now() - adHoldAt < AD_HOLD_MS) { stallWatch(); return; }
       var edge = liveEdge();
       // con hls.js (bloqueo de anuncios) no se salta al borde: en un cambio de anuncio a respaldo el salto lo hace él y puede
       // quedarse esperando segmentos que ya no están; se recarga directamente
@@ -716,6 +821,8 @@
   }
 
   function pick(i) {
+    hevcAdQi = 0;
+    if (recOn) { recOn = false; stopHls(); }
     qi = i; store('tq', quals[qi].name);
     if (isVod) resumeAt = seekTarget !== null ? seekTarget : (resumeAt || v.currentTime);   // no perder la posición al cambiar de calidad
     resetSeek();
@@ -749,7 +856,7 @@
     if (k === 'back' || k === 'stop') close();
     else if (k === 'playpause') togglePause();
     else if (k === 'play') { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
-    else if (k === 'pause') v.pause();
+    else if (k === 'pause') { userPaused = true; v.pause(); }
     else if (isVod && (k === 'rw' || k === 'ff')) seekPress(k === 'rw' ? -1 : 1, true);
     else if (hidden && (k === 'ok' || k === 'left' || k === 'right' || k === 'up' || k === 'down')) {
       focusDefault();                                  // con el panel oculto: OK pausa y las flechas solo lo muestran
@@ -792,7 +899,13 @@
   v.addEventListener('playing', function () { retried = false; stallStop(); say(''); renderState(); });
   v.addEventListener('seeking', function () { lastSeekAt = Date.now(); catchReset(); });
   v.addEventListener('seeked', function () { lastSeekAt = Date.now(); });   // un salto (propio o tras un atasco): se mide desde cero
-  v.addEventListener('waiting', function () { catchReset(); if (isOpen) { say(I18n.t('loading')); stallWatch(); liveStalled(); liveCushion(); } });
+  v.addEventListener('waiting', function () {
+    catchReset();
+    if (isOpen) {
+      say(I18n.t('loading'));
+      stallWatch(); liveStalled(); liveCushion();
+    }
+  });
   v.addEventListener('stalled', stallWatch);
   v.addEventListener('timeupdate', function () { updTime(); savePos(false); catchUp(); liveCalm(); });
   v.addEventListener('loadstart', function () { resumeTry = 0; });      // flujo nuevo (calidad, hls.js, reintento): intentos de salto de cero
@@ -801,7 +914,7 @@
   v.addEventListener('pause', function () {
     if (isOpen && v.getAttribute('src')) { if (!isVod && !pausedAt) pausedAt = Date.now(); savePos(true); renderState(); showOvl(); }
   });
-  v.addEventListener('play', function () { if (isOpen) { resumeLive(); renderState(); showOvl(); } });
+  v.addEventListener('play', function () { if (isOpen) { userPaused = false; resumeLive(); renderState(); showOvl(); } });
   v.addEventListener('error', function () {
     if (!isOpen || !v.getAttribute('src') || hls || hlsStarting) return;
     if (!retried) { retried = true; keepPosition(); load(); }   // un reintento con token nuevo, sin perder la posición
@@ -835,6 +948,7 @@
     } else if ((k === 'adblock' || k === 'usher') && !isVod) {
       unmuteFailed = false;
       retried = false;
+      hevcAdQi = 0;
       load();                                           // otro token/lista de usher y, si toca, por hls.js
     }
   });

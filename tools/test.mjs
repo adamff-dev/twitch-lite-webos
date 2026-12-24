@@ -306,6 +306,11 @@ function boot(o = {}) {
   assert.equal(tokenCalls(pt).length, 2);
   assert.equal(tokenCalls(pt)[1].opts.headers.Authorization, undefined, 'el respaldo de anuncios va SIEMPRE anónimo (con sesión Twitch también le sirve el anuncio)');
   assert.equal(tokenCalls(pt)[1].opts.headers['Client-ID'], WEBID);
+  await pt.w.Api.playback({ type: 'stream', login: 'x' }, 'autoplay', false, 'android');
+  const signed = tokenCalls(pt)[2], sb = JSON.parse(signed.opts.body)[0];
+  assert.equal(signed.opts.headers.Authorization, 'OAuth acc1', 'vista previa con plataforma: va con la sesión');
+  assert.deepEqual([sb.variables.playerType, sb.variables.platform], ['autoplay', 'android']);
+  assert.notEqual(sb.extensions.persistedQuery.sha256Hash, JSON.parse(tokenCalls(pt)[0].opts.body)[0].extensions.persistedQuery.sha256Hash, 'con la consulta que respeta platform');
   pt = boot({ clientId: 'cid123', ls: { tauth: JSON.stringify({ access: 'acc1', userId: '42', login: 'demo_user', cid: 'cid123' }) } });
   await pt.w.Api.playback({ type: 'stream', login: 'x' });
   assert.equal(tokenCalls(pt)[0].opts.headers.Authorization, undefined, 'con otro Client-ID la sesión no sirve para el GraphQL: anónimo');
@@ -406,6 +411,53 @@ function boot(o = {}) {
   const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://x/v.m3u8\n#EXTINF:2.000,Amazon|1\n';
   assert.equal(loaded(master), master, 'la lista maestra no se toca');
   ok('bloqueo de anuncios: el filtro quita segmentos del anunciante y respeta listas sin ellos');
+
+  // onBlock avisa solo cuando de verdad se sustituye un anuncio: una vez por bloque, y se rearma con la lista limpia
+  {
+    const BK2 = '#EXTM3U\n#EXTINF:2.000,live\nb.ts\n';
+    let blocks = 0, bk = '';
+    const OB = A.makeAdblockLoaders(FH, { backup: (done) => done(bk), onLeak() {}, onBlock: () => { blocks++; } }).pLoader;
+    const run = (body) => new OB({}).load({ body, url: 'u-ob' }, {}, { onSuccess() {} });
+    run(allAds);
+    assert.equal(blocks, 0, 'el anuncio se deja ver (sin respaldo al abrir): no avisa');
+    bk = BK2;
+    run(clean);
+    assert.equal(blocks, 0, 'lista limpia: no avisa');
+    run(allAds);
+    assert.equal(blocks, 1, 'sustituido por el respaldo: avisa');
+    run(allAds);
+    assert.equal(blocks, 1, 'mientras dura el bloque no repite');
+    run(clean);
+    run(AD);
+    assert.equal(blocks, 2, 'otro bloque de anuncio vuelve a avisar');
+  }
+  ok('bloqueo de anuncios: avisa con onBlock solo cuando bloquea de verdad');
+
+  // anuncios con título "live" (marcados solo por DATERANGE stitched-ad y PROGRAM-DATE-TIME)
+  {
+    const iso = (ms) => new Date(ms).toISOString();
+    const T0 = Date.parse('2026-11-16T12:00:00.000Z');
+    const ps = (i, title, uri) => '#EXT-X-PROGRAM-DATE-TIME:' + iso(T0 + i * 2000) + '\n#EXTINF:2.000,' + title + '\n' + uri + '\n';
+    const DRA = '#EXT-X-DATERANGE:ID="stitched-ad-x",CLASS="twitch-stitched-ad",START-DATE="' + iso(T0 + 4000) + '",DURATION=4.0\n';
+    const HID = '#EXTM3U\n' + DRA + ps(0, 'live', 'l1.ts') + ps(1, 'live', 'l2.ts') + ps(2, 'live', 'a1.ts') + ps(3, 'live', 'a2.ts');
+    const hidClean = A.filterVariantPlaylist(HID);
+    assert.ok(hidClean.indexOf('l1.ts') >= 0 && hidClean.indexOf('l2.ts') >= 0, 'conserva la emisión');
+    assert.ok(!/a1\.ts|a2\.ts|stitched-ad/.test(hidClean), 'quita los anuncios con título live por su DATERANGE');
+    const onlyHid = '#EXTM3U\n' + DRA + ps(2, 'live', 'a1.ts') + ps(3, 'live', 'a2.ts');
+    assert.equal(A.onlyAds(onlyHid), true, 'solo anuncios aunque el título sea live');
+    assert.equal(A.needsBackup(HID), true, 'anuncio tras la emisión aunque el título sea live');
+    const oldRange = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-old",CLASS="twitch-stitched-ad",START-DATE="' + iso(T0 - 10000) + '",DURATION=4.0\n' + ps(0, 'live', 'l1.ts') + ps(1, 'live', 'l2.ts');
+    assert.equal(A.onlyAds(oldRange), false, 'un DATERANGE antiguo no marca los segmentos actuales');
+    assert.equal(A.needsBackup(oldRange), false);
+    // lowLatency no promueve una precarga que ya cae dentro del tramo de anuncio (aunque la lista acabe en "live")
+    const preAd = '#EXTM3U\n' + DRA + ps(0, 'live', 'l1.ts') + ps(1, 'live', 'l2.ts') + '#EXT-X-TWITCH-PREFETCH:pa.ts\n';
+    assert.equal(A.lowLatency(preAd), preAd, 'no se promueve la precarga si cae en el anuncio');
+    const inAdLast = '#EXTM3U\n' + DRA + ps(0, 'live', 'l1.ts') + ps(2, 'live', 'a1.ts') + '#EXT-X-TWITCH-PREFETCH:pa2.ts\n';
+    assert.equal(A.lowLatency(inAdLast), inAdLast, 'si el último segmento ya es del anuncio tampoco');
+    const postAd = '#EXTM3U\n' + DRA + ps(0, 'live', 'l1.ts') + ps(1, 'live', 'l2.ts') + ps(4, 'live', 'l3.ts') + '#EXT-X-TWITCH-PREFETCH:p3.ts\n';
+    assert.match(A.lowLatency(postAd), /#EXTINF:2\.000,live\np3\.ts\n/, 'fuera del tramo de anuncio sí se promueve');
+  }
+  ok('bloqueo de anuncios: detecta por DATERANGE los anuncios con título live y no promueve su precarga');
 
   // baja latencia: la precarga de Twitch pasa a segmentos normales (solo tras un segmento de la emisión) y se quita EXT-X-START
   const LL = '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-START:TIME-OFFSET=0.000\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:1.500,live\nl2.ts\n' +
@@ -510,49 +562,91 @@ function boot(o = {}) {
   }
   ok('baja latencia: el ABR ignora la muestra y no aborta la precarga promovida (a ritmo de emisión)');
 
-  // lista solo de anuncios (mid-roll): se sustituye por la del respaldo; si el respaldo falla se deja pasar el anuncio y se avisa
+  // lista solo de anuncios (mid-roll): se sustituye por la del respaldo; si el respaldo falla se repite la última lista limpia
+  // y, si no hay ninguna (directo abierto en medio de un anuncio), se deja ver el anuncio en silencio: nunca pantalla negra
   assert.equal(A.onlyAds(allAds), true);
   assert.equal(A.onlyAds(AD), false, 'con segmentos de la emisión no es solo anuncio');
   assert.equal(A.onlyAds(clean), false);
   assert.equal(A.onlyAds('#EXTM3U\n'), false);
   const BK = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n#EXTINF:2.000,live\nb1.ts\n#EXTINF:2.000,live\nb2.ts\n';
-  const run = (body, opts) => { let r; const calls = { backup: 0, leak: 0 };
-    const PB = A.makeAdblockLoaders(FH, { backup: (done) => { calls.backup++; opts.backup(done); }, onLeak: () => { calls.leak++; } }).pLoader;
-    new PB({}).load({ body }, {}, { onSuccess: (x) => { r = x.data; } }); return { r: () => r, calls }; };
+  const run = (body, opts, o = {}) => { let r; const calls = { backup: 0, leak: 0, hold: 0 };
+    const PB = A.makeAdblockLoaders(FH, {
+      backup: (done) => { calls.backup++; opts.backup(done); },
+      onLeak: () => { calls.leak++; }, onHold: () => { calls.hold++; } }).pLoader;
+    const inst = new PB({});
+    inst.load({ body, url: o.url || 'u' }, {}, { onSuccess: (x) => { r = x.data; } });
+    return { r: () => r, calls, inst }; };
   let b = run(allAds, { backup: (done) => done(BK) });
   assert.equal(b.r(), BK, 'mid-roll: se sirve la lista del respaldo');
-  assert.deepEqual(b.calls, { backup: 1, leak: 0 });
-  b = run(allAds, { backup: (done) => done('') });
-  assert.equal(b.r(), allAds, 'respaldo vacío: pasa el anuncio original');
-  assert.deepEqual(b.calls, { backup: 1, leak: 1 }, 'y se avisa de la fuga');
-  b = run(allAds, { backup: (done) => done('#EXTM3U\n#EXTINF:2.000,Amazon|9\nz.ts\n') });
-  assert.equal(b.r(), allAds, 'un respaldo que también trae solo anuncio no vale');
-  assert.equal(b.calls.leak, 1);
+  assert.deepEqual(b.calls, { backup: 1, leak: 0, hold: 0 });
+  // sin lista limpia previa y sin respaldo limpio (fallo, o también solo anuncio): el anuncio se entrega ya y se avisa
+  for (const bad of ['', '#EXTM3U\n#EXTINF:2.000,Amazon|9\nz.ts\n']) {
+    b = run(allAds, { backup: (done) => done(bad) }, { url: 'u-nobk' });
+    assert.equal(b.r(), allAds, 'sin respaldo limpio no se deja la pantalla en negro');
+    assert.deepEqual(b.calls, { backup: 1, leak: 1, hold: 0 });
+  }
+  // destruir el cargador antes de que conteste el respaldo: no se entrega nada
+  {
+    let late, delivered = false;
+    const PBD = A.makeAdblockLoaders(FH, { backup: (done) => { late = done; } }).pLoader;
+    const inst = new PBD({});
+    inst.load({ body: allAds, url: 'u-cancel' }, {}, { onSuccess: () => { delivered = true; } });
+    inst.destroy();
+    late(BK);
+    assert.equal(delivered, false);
+  }
+  // sin respaldo limpio, onNoBackup puede cambiar de fuente (grabación en curso): entonces no se entrega la lista
+  {
+    let asked = 0, delivered = 0, leaks = 0, ok2 = true;
+    const PR = A.makeAdblockLoaders(FH, { backup: (done) => done(''), onNoBackup: () => { asked++; return ok2; }, onLeak: () => { leaks++; } }).pLoader;
+    const get = (body) => new PR({}).load({ body, url: 'u-rec' }, {}, { onSuccess: () => { delivered++; } });
+    get(allAds);
+    assert.deepEqual([asked, delivered, leaks], [1, 0, 0]);
+    ok2 = false; get(allAds);
+    assert.deepEqual([asked, delivered, leaks], [2, 1, 1], 'sin grabación sigue la salida de siempre');
+  }
   // empieza un anuncio: segmentos de la emisión y, tras ellos, los del anunciante -> respaldo ya, sin esperar a que todo sea anuncio
   assert.equal(A.needsBackup(AD), true, 'anuncio tras la emisión');
   assert.equal(A.needsBackup(allAds), true);
   assert.equal(A.needsBackup(clean), false);
   b = run(AD, { backup: (done) => done(BK) });
   assert.equal(b.r(), BK, 'al empezar el anuncio se sirve el respaldo');
-  assert.deepEqual(b.calls, { backup: 1, leak: 0 });
+  assert.deepEqual(b.calls, { backup: 1, leak: 0, hold: 0 });
   b = run(AD, { backup: (done) => done('') });
   assert.equal(b.r(), cleaned, 'si el respaldo falla se filtra el anuncio');
-  assert.deepEqual(b.calls, { backup: 1, leak: 0 }, 'y no es fuga: aún queda emisión');
+  assert.deepEqual(b.calls, { backup: 1, leak: 0, hold: 0 }, 'y no es fuga: aún queda emisión');
+  // ...pero si la lista filtrada deja de traer segmentos nuevos, se deja ver el anuncio antes de que se agote el búfer
+  {
+    let leaks = 0, r;
+    const PS = A.makeAdblockLoaders(FH, { backup: (done) => done(''), onLeak: () => { leaks++; } }).pLoader;
+    const get = () => { new PS({}).load({ body: AD, url: 'u-stuck' }, {}, { onSuccess: (x) => { r = x.data; } }); return r; };
+    const realNow = m.w.Date.now; let now = 4e12; m.w.Date.now = () => now;
+    try {
+      assert.equal(get(), cleaned);
+      now += 2000; assert.equal(get(), cleaned); assert.equal(leaks, 0);
+      now += 2500; assert.equal(get(), A.lowLatency(AD), 'atascada 4,5 s: se entrega la lista original');
+      assert.equal(leaks, 1, 'y se silencia');
+    } finally { m.w.Date.now = realNow; }
+  }
   // el anuncio acaba: solo quedan restos al principio de la lista -> se quitan y la secuencia avanza, sin respaldo
   const HEAD = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:2.000,Amazon|1\na1.ts\n#EXTINF:2.000,Amazon|1\na2.ts\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:2.000,live\nl2.ts\n';
   assert.equal(A.needsBackup(HEAD), false, 'anuncio solo al principio');
   b = run(HEAD, { backup: (done) => done(BK) });
   assert.equal(b.r(), '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:2.000,live\nl2.ts\n', 'se quitan y la numeración avanza');
-  assert.deepEqual(b.calls, { backup: 0, leak: 0 });
+  assert.deepEqual(b.calls, { backup: 0, leak: 0, hold: 0 });
   let late; const PL2 = A.makeAdblockLoaders(FH, { backup: (done) => { late = done; }, onLeak() {} }).pLoader;
   let got; new PL2({}).load({ body: allAds }, {}, { onSuccess: (x) => { got = x.data; } });
   assert.equal(got, undefined, 'espera al respaldo antes de entregar la lista');
   late(BK);
   assert.equal(got, BK);
-  // un fallo puntual del respaldo no deja pasar el anuncio: se repite la última lista limpia (hasta 15 s) y se reintenta en la siguiente petición
+  // un fallo puntual del respaldo se cubre repitiendo la última lista limpia unos segundos; pasado eso se deja ver el anuncio
   {
-    const calls = { leak: 0 }; let mode = 'ok';
-    const PB = A.makeAdblockLoaders(FH, { backup: (done) => done(mode === 'ok' ? BK : ''), onLeak: () => { calls.leak++; } }).pLoader;
+    const calls = { leak: 0, hold: 0 }; let mode = 'ok';
+    const PB = A.makeAdblockLoaders(FH, {
+      backup: (done) => done(mode === 'ok' ? BK : ''),
+      onLeak: () => { calls.leak++; },
+      onHold: () => { calls.hold++; }
+    }).pLoader;
     const get = (body) => { let r; new PB({}).load({ body, url: 'u1' }, {}, { onSuccess: (x) => { r = x.data; } }); return r; };
     const realNow = m.w.Date.now; let now = 1e12; m.w.Date.now = () => now;
     try {
@@ -560,15 +654,45 @@ function boot(o = {}) {
       mode = 'fail'; now += 3000;
       assert.equal(get(allAds), BK, 'el respaldo falla: se repite la última lista limpia, no el anuncio');
       assert.equal(calls.leak, 0, 'sin fuga');
-      now += 10000;                                   // 13 s desde la última lista limpia real: aún vale
+      assert.equal(calls.hold, 1, 'y se avisa para no recargar el flujo durante la espera');
+      now += 4000;                                    // 7 s desde la última lista limpia real: aún vale
       assert.equal(get(allAds), BK);
       assert.equal(calls.leak, 0);
-      now += 3000;                                    // 16 s: la repetida no renueva la caducidad
-      assert.equal(get(allAds), allAds, 'pasado el plazo se deja pasar el anuncio');
-      assert.equal(calls.leak, 1, 'y se avisa de la fuga');
+      now += 2000;                                    // 9 s: la repetida no renueva la caducidad y ya no vale
+      assert.equal(get(allAds), allAds, 'caducada la última lista limpia se deja ver el anuncio, sin congelar la imagen');
+      assert.equal(calls.leak, 1, 'y se avisa para silenciarlo');
+      assert.equal(calls.hold, 2);
       mode = 'ok'; now += 1000;
       assert.equal(get(allAds), BK, 'el respaldo vuelve a funcionar');
     } finally { m.w.Date.now = realNow; }
+  }
+  // sin respaldo (p. ej. HEVC si no hay H.264 al que pasar): también se repite la última lista limpia; si onAd lo gestiona no se entrega
+  {
+    const CLEAN2 = '#EXTM3U\n#EXTINF:2.000,live\nc1.ts\n';
+    const calls = { leak: 0, hold: 0 };
+    const PNB = A.makeAdblockLoaders(FH, { onLeak: () => { calls.leak++; }, onHold: () => { calls.hold++; } }).pLoader;
+    const get = (body, url) => { let r; new PNB({}).load({ body, url: url || 'u2' }, {}, { onSuccess: (x) => { r = x.data; } }); return r; };
+    const realNow = m.w.Date.now; let now = 2e12; m.w.Date.now = () => now;
+    try {
+      assert.equal(get(CLEAN2), CLEAN2);
+      assert.equal(get(allAds), CLEAN2, 'sin respaldo se repite la última lista limpia');
+      assert.equal(calls.hold, 1);
+      assert.equal(calls.leak, 0);
+      now += 9000;
+      assert.equal(get(allAds), allAds, 'pasado el plazo se deja pasar el anuncio');
+      assert.equal(calls.leak, 1);
+    } finally { m.w.Date.now = realNow; }
+    let handled = 0, delivered = false, leaked = 0;
+    const PA = A.makeAdblockLoaders(FH, { onAd: () => { handled++; return true; }, onLeak: () => { leaked++; } }).pLoader;
+    new PA({}).load({ body: allAds, url: 'u3' }, {}, { onSuccess: () => { delivered = true; } });
+    assert.equal(handled, 1);
+    assert.equal(delivered, false, 'si onAd cambia de flujo no se entrega el anuncio');
+    assert.equal(leaked, 0);
+    let delivered2 = false;
+    const PA2 = A.makeAdblockLoaders(FH, { onAd: () => false, onLeak: () => { leaked++; } }).pLoader;
+    new PA2({}).load({ body: allAds, url: 'u4' }, {}, { onSuccess: () => { delivered2 = true; } });
+    assert.equal(delivered2, true);
+    assert.equal(leaked, 1, 'si onAd no puede cambiar de flujo sigue la salida segura');
   }
   ok('bloqueo de anuncios: mid-roll sustituido por la lista de respaldo, con salida segura si falla');
 
@@ -612,6 +736,53 @@ function boot(o = {}) {
   }
   ok('directo con HEVC: Auto adaptativo entre las variantes H.264 y 1440p manual intacto');
 
+  // HEVC manual con anuncio: se pasa temporalmente a la mejor calidad H.264 (el respaldo no se puede mezclar) y luego vuelve a HEVC
+  {
+    const inf = (name, codecs, bw, res) => `#EXT-X-MEDIA:TYPE=VIDEO,NAME="${name}"\n#EXT-X-STREAM-INF:BANDWIDTH=${bw}${res ? ',RESOLUTION=' + res : ''},CODECS="${codecs}"\nhttps://video-weaver.example/${name}-${codecs.slice(0, 4)}.m3u8\n`;
+    const av = 'avc1.64002A,mp4a.40.2', hv = 'hvc1.1.6.L153.B0,mp4a.40.2';
+    const master = '#EXTM3U\n' + inf('1440p60', hv, 9000000, '2560x1440') + inf('1080p60', av, 8000000, '1920x1080') + inf('720p60', av, 3000000, '1280x720');
+    const ALLAD = '#EXTM3U\n#EXTINF:2.000,Amazon|1\na1.ts\n#EXTINF:2.000,Amazon|1\na2.ts\n';
+    const CLEAN = '#EXTM3U\n#EXTINF:2.000,live\nl1.ts\n';
+    const insts = [], blobs = [];
+    function BaseLoader() {}
+    BaseLoader.prototype.load = function (ctx, cfg, cb) { cb.onSuccess({ data: ctx.body }, {}, ctx, null); };
+    function Hs(config) {
+      const h = { config, loaded: '', handlers: {}, destroyed: false,
+        on(e, f) { this.handlers[e] = f; }, attachMedia() {}, loadSource(x) { this.loaded = x; }, destroy() { this.destroyed = true; } };
+      insts.push(h);
+      return h;
+    }
+    Hs.DefaultConfig = { loader: BaseLoader };
+    Hs.isSupported = () => true; Hs.Events = FakeHls.Events; Hs.ErrorTypes = FakeHls.ErrorTypes;
+    const opts = { master, media: ALLAD, ls: { settings: JSON.stringify({ adblock: 'on' }), tq: '1440p60' }, beforeScripts: (win) => {
+      win.Hls = Hs;
+      win.Blob = function (parts) { this.text = parts.join(''); };
+      win.URL.createObjectURL = (b) => 'blob:' + blobs.push(b.text);
+      win.URL.revokeObjectURL = () => {};
+    } };
+    const hb = boot(opts);
+    hb.w.Player.open({ type: 'stream', login: 'foo', name: 'Foo' }, () => {});
+    await hb.until(() => insts.length === 1 && insts[0].loaded, 'hls.js HEVC directo');
+    insts[0].handlers.manifest();
+    assert.match(blobs[0], /1440p60-hvc1\.m3u8/);
+    assert.equal(hb.$('v').paused, false, 'reproduciendo');
+    let delivered = false;
+    new insts[0].config.pLoader({}).load({ body: ALLAD, url: 'u-hevc' }, {}, { onSuccess: () => { delivered = true; } });
+    assert.equal(delivered, false, 'no se entrega el anuncio: se recarga en H.264');
+    await hb.until(() => insts.length === 2 && insts[1].loaded, 'hls.js H.264 tras el anuncio');
+    assert.equal(insts[0].destroyed, true);
+    assert.match(insts[1].loaded, /1080p60-avc1\.m3u8/, 'usa la mejor calidad H.264');
+    assert.equal(blobs.length, 1, 'H.264 va con su lista directa, sin maestra HEVC');
+    insts[1].handlers.manifest();
+    await sleep(1200);
+    assert.equal(insts.length, 2, 'con el anuncio aún en la lista sigue en H.264');
+    opts.media = CLEAN;
+    await hb.until(() => insts.length === 3 && insts[2].loaded, 'vuelta a HEVC al acabar el anuncio', 4000);
+    assert.match(blobs[1], /1440p60-hvc1\.m3u8/, 'restaura la calidad HEVC elegida');
+    hb.key(hb.K.back); hb.key(hb.K.back);
+  }
+  ok('directo HEVC manual: un anuncio pasa temporalmente a H.264 y al acabar vuelve a HEVC');
+
   // directo con el ajuste activo: se reproduce por hls.js; apagarlo en caliente vuelve al reproductor nativo
   const li = { destroyed: false, loaded: '', attached: false, handlers: {}, config: null,
     on(e, f) { this.handlers[e] = f; }, attachMedia() { this.attached = true; },
@@ -638,6 +809,7 @@ function boot(o = {}) {
   await sleep(50);
   assert.equal(bkCalls(), 1, 'con el respaldo reciente no se vuelve a pedir');
   ok('directo con hls.js: el respaldo de anuncios se precarga una sola vez');
+
 
   // baja latencia: objetivo en segundos (no 3 × TARGETDURATION) según la duración del segmento, y recuperación de la deriva saltando dentro del búfer
   assert.equal(li.config.liveSyncDuration, 4, 'sin lista aún (o con segmentos de 2 s) arranca a 4 s del final de la lista');
@@ -793,6 +965,27 @@ function boot(o = {}) {
   await lv.until(() => li.loaded, 'hls.js de nuevo tras la recarga');
   lv.w.CONFIG.STALL_MS = 8000;
   ok('directo con hls.js: un atasco recarga el flujo');
+  // el aviso "Bloqueando anuncios" sale cuando se sustituye un anuncio, no al abrir el directo
+  assert.equal(lv.$('ptoast').hidden, true, 'al abrir el directo sin anuncio no hay aviso');
+  {
+    const P = FakeHls.DefaultConfig.loader.prototype, old = P.load;
+    P.load = function (ctx, cfg, cb) { cb.onSuccess({ data: ctx.body }, {}, ctx, null); };
+    try {
+      const pl = new li.config.pLoader({});
+      pl.load({ body: '#EXTM3U\n#EXTINF:2.000,live\nl1.ts\n', url: 'u-toast' }, {}, { onSuccess() {} });
+      const ad = () => pl.load({ body: '#EXTM3U\n#EXTINF:2.000,Amazon|1\na1.ts\n', url: 'u-toast' }, {}, { onSuccess() {} });
+      const live = () => pl.load({ body: '#EXTM3U\n#EXTINF:2.000,live\nl1.ts\n', url: 'u-toast' }, {}, { onSuccess() {} });
+      ad();
+      await sleep(50);
+      assert.equal(lv.$('ptoast').hidden, true, 'el anuncio de arranque se bloquea sin aviso');
+      const realNow = lv.w.Date.now;
+      lv.w.Date.now = () => realNow() + 20000;
+      try { live(); ad(); await lv.until(() => !lv.$('ptoast').hidden, 'aviso al bloquear un corte posterior'); }
+      finally { lv.w.Date.now = realNow; }
+    } finally { P.load = old; }
+  }
+  assert.equal(lv.$('ptoast').hidden, false, 'al detectar un anuncio sale el aviso');
+  assert.match(lv.$('ptoast').textContent, /Bloqueando anuncios/, 'con el texto de bloqueo');
   lv.key(lv.K.green);
   for (let i = 0; i < 3; i++) lv.key(lv.K.down);
   lv.key(lv.K.right);

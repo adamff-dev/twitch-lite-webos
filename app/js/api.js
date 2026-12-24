@@ -4,6 +4,7 @@
   var GQL = 'https://gql.twitch.tv/gql';
   var CID = 'kd1unb4b3q4t58fwlpcbzcbnm76a8fp';        // Client-ID del reproductor web (el mismo que usa Twire)
   var TOKEN_HASH = '0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712'; // PlaybackAccessToken (de Twire)
+  var PLATFORM_HASH = 'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9'; // la misma consulta, que sí respeta platform (y la exige)
   var PAGE = 24, MAX = 96, CATS = 12;                              // tope de tarjetas en el DOM
   var SF = 'id title viewersCount previewImageURL(width:440,height:248) broadcaster{login displayName} game{displayName}';
 
@@ -328,7 +329,18 @@
   }
 
   // Obtiene token + master playlist de un directo ({login}) o de un VOD ({type:'video', id}). Devuelve {master, variants}.
-  function playback(item, playerType) {
+  // Grabación en curso del directo (VOD que Twitch escribe mientras emite, sin anuncios). null si el canal no la publica.
+  function recording(login) {
+    return query('{user(login:' + JSON.stringify(String(login)) + '){videos(first:1,type:ARCHIVE,sort:TIME){edges{node{id status}}}}}').then(function (d) {
+      var e = d && d.user && d.user.videos && d.user.videos.edges[0];
+      if (!e || e.node.status !== 'RECORDING') return null;
+      // noSub: un 403 es "no hay grabación"; no se intenta rodear la restricción de suscriptores
+      return playback({ type: 'video', id: e.node.id }, undefined, true).then(function (r) { return r.variants.length ? r.variants : null; });
+    });
+  }
+
+  // Con platform (respaldos de la vista previa con sesión) el token se pide con la cuenta y para esa plataforma.
+  function playback(item, playerType, noSub, platform) {
     var vod = item.type === 'video';
     var body = [{
       operationName: 'PlaybackAccessToken',
@@ -337,13 +349,17 @@
       },
       extensions: { persistedQuery: { version: 1, sha256Hash: TOKEN_HASH } }
     }];
-    // El respaldo anti-anuncios (playerType distinto de 'site') se pide SIEMPRE como anónimo: con la sesión del usuario Twitch le sirve
-    // también el anuncio en la lista 'picture-by-picture' (visto en la TV con sesión; anónimo da emisión limpia).
-    return (playerType && playerType !== 'site' ? post(body) : tokenPost(body)).then(function (j) {
+    if (platform) {
+      body[0].variables.platform = platform;
+      body[0].extensions.persistedQuery.sha256Hash = PLATFORM_HASH;
+    }
+    // Los respaldos anti-anuncios (playerType distinto de 'site') sin platform se piden como anónimos; con platform, con la sesión:
+    // según el corte y la cuenta, unos u otros salen limpios, así que el reproductor tiene de los dos.
+    return (!platform && playerType && playerType !== 'site' ? post(body) : tokenPost(body)).then(function (j) {
       var d = (Array.isArray(j) ? j[0] : j).data;
       var t = d && (vod ? d.videoPlaybackAccessToken : d.streamPlaybackAccessToken);
       if (!t) {
-        if (vod) return subonly(item.id);
+        if (vod && !noSub) return subonly(item.id);
         throw gone();
       }
       var master = 'https://usher.ttvnw.net/' + (vod ? 'vod/' + encodeURIComponent(item.id) : 'api/channel/hls/' + encodeURIComponent(item.login)) + '.m3u8' +
@@ -351,7 +367,7 @@
         '&allow_audio_only=true&allow_source=true&type=any&fast_bread=true&platform=web&supported_codecs=' + (playerType && playerType !== 'site' ? 'h264' : codecs()) + '&p=' + Math.floor(Math.random() * 1e6);
       return timeout(fetch(master), 10000).then(function (r) {
         if (r.status === 404 || r.status === 403) {
-          if (vod) return subonly(item.id);
+          if (vod && !noSub) return subonly(item.id);
           throw gone();
         }
         return r.text().then(function (txt) { return { master: master, variants: parseMaster(txt), muted: txt.indexOf('-muted') >= 0 }; });
@@ -362,5 +378,5 @@
     });
   }
 
-  w.Api = { MAX: MAX, timeout: timeout, channelVideos: channelVideos, topStreams: topStreams, topGames: topGames, gameStreams: gameStreams, search: search, playback: playback, parseMaster: parseMaster, lang: lang, vodComments: vodComments, channelId: channelId, text: text };
+  w.Api = { MAX: MAX, timeout: timeout, channelVideos: channelVideos, topStreams: topStreams, topGames: topGames, gameStreams: gameStreams, search: search, playback: playback, recording: recording, parseMaster: parseMaster, lang: lang, vodComments: vodComments, channelId: channelId, text: text };
 })(window);
