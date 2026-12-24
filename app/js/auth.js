@@ -203,8 +203,42 @@
     }, function () { return ''; });
   }
 
+  /* ----- Seguir canales (GraphQL privado, solo con tvSession) ----- */
+  function gql(q, retried) {
+    return Api.timeout(fetch('https://gql.twitch.tv/gql', {
+      method: 'POST',
+      headers: { 'Client-ID': w.CONFIG.TV_CLIENT_ID, 'Content-Type': 'text/plain;charset=UTF-8', Authorization: 'OAuth ' + st.access, 'X-Device-Id': deviceId() },
+      body: JSON.stringify({ query: q })
+    }), 10000).then(function (r) {
+      if (r.status === 401 && !retried && st.refresh) return refresh().then(function () { return gql(q, true); });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json().then(function (j) {
+        if (j.errors && j.errors.length) throw new Error(j.errors[0].message);
+        return j.data || {};
+      });
+    });
+  }
+  // {id, on: si se sigue el canal}. null si no se puede saber (canal inexistente, sesión no aceptada) o es el propio.
+  function followState(login) {
+    return gql('{user(login:' + JSON.stringify(String(login)) + '){id self{follower{followedAt}}}}').then(function (d) {
+      var u = d.user;
+      return u && u.self && u.id !== st.userId ? { id: u.id, on: !!u.self.follower } : null;
+    });
+  }
+  // Sigue (on) o deja de seguir el canal con ese id. Rechaza si Twitch no lo hace.
+  function setFollow(id, on) {
+    var t = 'targetID:' + JSON.stringify(String(id));
+    return gql(on ? 'mutation{followUser(input:{disableNotifications:false,' + t + '}){follow{followedAt} error{code}}}'
+      : 'mutation{unfollowUser(input:{' + t + '}){follow{followedAt}}}').then(function (d) {
+      var r = on ? d.followUser : d.unfollowUser;
+      if (r && r.error) throw new Error(r.error.code);
+      if (!r || (on && !r.follow)) throw new Error('Twitch');
+    });
+  }
+
   w.Auth = {
     init: init, isLoggedIn: isLoggedIn, login: login, token: token, userId: userId, tvSession: tvSession, deviceId: deviceId, avatar: avatar, logout: logout, begin: begin, poll: poll,
-    followedStreams: followedStreams, followedChannels: followedChannels, liveNow: liveNow, userImage: userImage
+    followedStreams: followedStreams, followedChannels: followedChannels, liveNow: liveNow, userImage: userImage,
+    followState: followState, setFollow: setFollow
   };
 })(window);

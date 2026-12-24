@@ -28,6 +28,16 @@
     atT = setTimeout(function () { atoast.hidden = true; }, 2200);
   }
 
+  // Botón Seguir de la vista de un canal. Al cambiar algo, las listas de canales seguidos que haya debajo se vuelven a pedir.
+  function followedList(v) { return (v.tab === 'following' || v.tab === 'videos') && !v.login; }
+  var follow = Follow.control($('cfollow'), flash, function () {
+    if (view && followedList(view) && !Player.isOpen()) reloadView();   // se volvió a la lista antes de que Twitch respondiera
+    stack.forEach(function (v) {
+      if (!followedList(v)) return;
+      v.items = []; v.cursor = null; v.done = !v.fetch; v.scroll = 0;
+    });
+  });
+
   /* ---------- tarjetas ---------- */
   function cardHtml(it, i) {
     var cls = it.type === 'game' ? ' g' : it.type === 'channel' ? ' g c' : '';
@@ -115,7 +125,7 @@
   }
 
   function focusIdx(i) { setFocus(grid.children[i]); }
-  function topEls() { return Array.prototype.slice.call(app.querySelectorAll('#top .f')); }
+  function topEls() { return Array.prototype.slice.call(app.querySelectorAll('#top .f')).filter(function (e) { return !e.hidden; }); }
   function activeTab() { return app.querySelector('.tab.on') || app.querySelector('#top .f'); }
 
   function move(dir) {
@@ -156,7 +166,7 @@
   /* ---------- vistas ---------- */
   // fetch(cursor) -> Promise<{items, cursor, hasNext}>. Sin fetch = vista estática con mensaje.
   function makeView(o) {
-    return { tab: o.tab, title: o.title || '', items: [], cursor: null, done: !o.fetch, fetch: o.fetch || null, focus: 0, scroll: 0, empty: o.empty || '', vars: o.vars };
+    return { tab: o.tab, title: o.title || '', items: [], cursor: null, done: !o.fetch, fetch: o.fetch || null, focus: 0, scroll: 0, login: o.login || '', empty: o.empty || '', vars: o.vars };
   }
   // El mensaje de vista vacía se guarda como clave y se traduce al mostrarlo (así cambia con el idioma).
   function emptyText(v) { return v.empty ? I18n.t(v.empty, v.vars) : ''; }
@@ -186,6 +196,9 @@
     if (foc && grid.contains(foc)) foc = null;           // la tarjeta se destruye; si el foco está en una pestaña, setFocus lo limpia
     markTabs();
     crumb.textContent = v.title;
+    $('top').classList[v.login ? 'add' : 'remove']('ch');
+    follow.set(v.login, v.title);
+    if (foc && foc.hidden) setFocus(activeTab());        // estaba en el botón Seguir, que se acaba de ocultar
     grid.innerHTML = '';
     appendItems(v.items, 0);
     content.scrollTop = v.scroll || 0;
@@ -245,7 +258,7 @@
 
   function openChannel(login, name) {
     push(makeView({
-      tab: view.tab, title: name,
+      tab: view.tab, title: name, login: login,
       fetch: function (c) { return Api.channelVideos(login, c); }, empty: 'empty.channel'
     }));
   }
@@ -278,6 +291,7 @@
 
   function onAuthChange() {
     refreshAcct();
+    if (view) follow.set(view.login, view.title);
     views.following = views.videos = null;               // dependen de la sesión
     if (view && (view.tab === 'following' || view.tab === 'videos')) switchTab(view.tab);
     else setFocus(grid.children[view ? view.focus : 0] || acct);   // no dejar el foco en el botón de cuenta
@@ -288,6 +302,7 @@
 
   function activate(el) {
     if (histInHist(el)) { histPick(el); return; }
+    if (el.id === 'cfollow') { follow.toggle(); return; }
     var tab = el.getAttribute('data-tab');
     if (tab) {
       if (tab === 'search') { qin.focus(); return; }     // abre el teclado en pantalla

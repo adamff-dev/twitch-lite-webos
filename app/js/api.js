@@ -182,6 +182,14 @@
       });
   }
 
+  // Datos del directo que cambian mientras se ve: espectadores, título y categoría. null si el canal no está emitiendo.
+  function liveInfo(login) {
+    return query('{user(login:' + JSON.stringify(String(login)) + '){stream{viewersCount title game{displayName}}}}').then(function (d) {
+      var s = d && d.user && d.user.stream;
+      return s ? { viewers: s.viewersCount || 0, title: s.title || '', game: s.game ? s.game.displayName : '' } : null;
+    });
+  }
+
   // Id numérico de un canal a partir de su login ('' si no existe). Lo piden 7TV y BTTV para los emotes.
   function channelId(login) {
     return query('{user(login:' + JSON.stringify(String(login)) + '){id}}').then(function (d) { return (d.user && d.user.id) || ''; });
@@ -378,5 +386,5 @@
     });
   }
 
-  w.Api = { MAX: MAX, timeout: timeout, channelVideos: channelVideos, topStreams: topStreams, topGames: topGames, gameStreams: gameStreams, search: search, playback: playback, recording: recording, parseMaster: parseMaster, lang: lang, vodComments: vodComments, channelId: channelId, text: text };
+  w.Api = { MAX: MAX, timeout: timeout, channelVideos: channelVideos, topStreams: topStreams, topGames: topGames, gameStreams: gameStreams, search: search, playback: playback, recording: recording, parseMaster: parseMaster, lang: lang, vodComments: vodComments, channelId: channelId, liveInfo: liveInfo, text: text };
 })(window);

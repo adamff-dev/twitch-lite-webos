@@ -72,6 +72,26 @@
   function claimed(earned, total) { flash(I18n.t('player.points', { n: fmtN(earned) }) + (total ? ' · ' + fmtN(total) : ''), 8000); }
   function startPoints() { if (isOpen && !isVod && item) Points.start(item.login, claimed, function () { return !v.paused && !v.ended && !document.hidden; }); }
 
+  /* ---------- seguir el canal y datos del directo ---------- */
+  var follow = Follow.control($('bfollow'), flash);
+  var LIVE_INFO_MS = 60000, liveInfoT = 0;    // cada cuánto se piden los espectadores (y el título y la categoría) del directo
+  function liveInfoTick() {
+    var it = item;
+    if (!isOpen || isVod || !it) return;
+    Api.liveInfo(it.login).then(function (s) {
+      if (!s || item !== it) return;              // sin emisión: se deja lo último que se supo
+      it.viewers = s.viewers; it.title = s.title; it.game = s.game;
+      info();
+    }, function () {});
+  }
+  function stopLiveInfo() { clearInterval(liveInfoT); liveInfoT = 0; }
+  function startLiveInfo() {
+    stopLiveInfo();
+    if (isVod) return;
+    liveInfoT = setInterval(liveInfoTick, LIVE_INFO_MS);
+    liveInfoTick();                               // ya: la lista desde la que se abrió puede ser antigua (y un aviso no trae la cifra)
+  }
+
   /* ---------- chat ---------- */
   // Esquina, tamaño, letra y opacidad del chat según los ajustes; el panel y los avisos se apartan del chat.
   function layoutChat() {
@@ -676,7 +696,7 @@
   function close() {
     savePos(true);
     loadId++; isOpen = false; menu = false; resumeAt = 0; hevcAdQi = 0; bkS = {}; rec = null; recOn = false; clearTimeout(hideT); clearTimeout(toastT); resetSeek();
-    Points.stop(); Chat.detach(); applyChat(); stopAds(); Notify.stop();
+    Points.stop(); Chat.detach(); applyChat(); stopAds(); Notify.stop(); stopLiveInfo(); follow.set('');
     stop(); say(''); st.hidden = true; toast.hidden = true;
     el.hidden = true; qm.hidden = true; ovl.hidden = true;
     var last = item;
@@ -694,7 +714,8 @@
     el.hidden = false; qm.hidden = true; st.hidden = true;
     quals = []; qi = 0;
     focusDefault();
-    info(); showOvl(); load(); startPoints(); startChat();
+    info(); showOvl(); load(); startPoints(); startChat(); startLiveInfo();
+    follow.set(it.login, it.name);
     Notify.start(isVod ? '' : it.login);               // aviso de directos de canales seguidos (en un VOD se avisa de todos)
   }
 
@@ -836,6 +857,7 @@
     else if (a === 'fwd') seekPress(1, false);
     else if (a === 'quality') openMenu();
     else if (a === 'chat') toggleChat();
+    else if (a === 'follow') follow.toggle();
     else if (a === 'close') close();
   }
 
@@ -931,8 +953,8 @@
   // Si la app pasa a segundo plano, se libera el decoder y se cierran chat y puntos; al volver se retoma todo.
   document.addEventListener('visibilitychange', function () {
     if (!isOpen) return;
-    if (document.hidden) { savePos(true); keepPosition(); loadId++; stop(); Points.stop(); Chat.detach(); stopAds(); }
-    else { retried = false; load(); startPoints(); startChat(); }
+    if (document.hidden) { savePos(true); keepPosition(); loadId++; stop(); Points.stop(); Chat.detach(); stopAds(); stopLiveInfo(); }
+    else { retried = false; load(); startPoints(); startChat(); startLiveInfo(); }
   });
 
   Settings.onChange(function (k) {

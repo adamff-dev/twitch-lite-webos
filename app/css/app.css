@@ -13,6 +13,8 @@ html,body{margin:0;height:100%;background:#0e0e10;color:#efeff1;overflow:hidden;
 .iw .tab{margin-right:0}
 .iw #q{padding-left:3vw}
 #q{width:14vw;box-sizing:content-box}
+/* en la vista de un canal la búsqueda se encoge para dejar sitio al nombre y al botón Seguir */
+#top.ch #q:not(.foc):not(:focus){width:5vw}
 #qhist{position:absolute;top:100%;left:0;right:0;margin-top:.4vw;z-index:5;background:rgba(24,24,27,.97);border-radius:.6vw;padding:.4vw;box-shadow:0 .4vw 1.2vw rgba(0,0,0,.6)}
 .hi{padding:.5vw .8vw;border-radius:.4vw;color:#efeff1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hi:before{content:"\21BA";color:#adadb8;margin-right:.6vw}
@@ -23,7 +25,9 @@ html,body{margin:0;height:100%;background:#0e0e10;color:#efeff1;overflow:hidden;
 #acct{margin:0 0 0 auto;color:#bf94ff;display:flex;align-items:center}
 .av{width:2.4vw;height:2.4vw;border-radius:50%;margin-right:.7vw}
 #lqr img{display:block;width:100%;height:100%}
-#crumb{margin-left:1vw;color:#bf94ff;font-weight:bold}
+#top>*{flex:none}
+#crumb{flex:0 1 auto;min-width:0;margin-left:1vw;color:#bf94ff;font-weight:bold;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#cfollow{margin:0 1vw;padding:.6vw 1.4vw;border-radius:.6vw;background:#3a3a3d;white-space:nowrap}
 /* margen simétrico de 1.5vw; #grid se ensancha 1vw para que el hueco tras la última columna no se pierda */
 #content{position:absolute;top:5.5vw;bottom:0;left:0;right:0;overflow:hidden;padding:1.3vw 1.5vw 0;box-sizing:border-box}
 #grid{display:flex;flex-wrap:wrap;margin-right:-1vw}

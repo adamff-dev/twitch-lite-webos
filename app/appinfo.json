@@ -7,7 +7,7 @@
   "title": "Twitch Lite",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
-  "iconColor": "#9146ff",
+  "iconColor": "#6d3bef",
   "resolution": "1920x1080",
   "disableBackHistoryAPI": true,
   "requiredACG": []

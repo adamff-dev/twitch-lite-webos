@@ -33,7 +33,7 @@ fs.cpSync(path.join(src, 'locales'), path.join(out, 'locales'), { recursive: tru
 fs.mkdirSync(path.join(out, 'js'), { recursive: true });
 fs.copyFileSync(path.join(src, 'js', 'hls.light.min.js'), path.join(out, 'js', 'hls.light.min.js'));
 
-// --- Iconos PNG (morado Twitch + triángulo de play) ---
+// --- Iconos PNG (docs/icon.png es una copia de largeIcon.png) ---
 const table = Array.from({ length: 256 }, (_, n) => {
   let c = n;
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
@@ -50,18 +50,27 @@ const chunk = (type, data) => {
   const c = Buffer.alloc(4); c.writeUInt32BE(crc(td));
   return Buffer.concat([len, td, c]);
 };
+// Bocadillo propio, de esquinas achaflanadas y borde uniforme, con un triángulo de play dentro (rejilla de 24 × 24).
+const BG = [0x6d, 0x3b, 0xef], FG = [255, 255, 255];
+const OUTER = [[5, 1], [19, 1], [23, 5], [23, 15], [19, 19], [12, 19], [7, 24], [7, 19], [5, 19], [1, 15], [1, 5]];
+const INNER = [[6, 3.4], [18, 3.4], [20.6, 6], [20.6, 14], [18, 16.6], [6, 16.6], [3.4, 14], [3.4, 6]];
+const PLAY = [[9.3, 5.8], [16.3, 10], [9.3, 14.2]];
+const inPoly = (poly, x, y) => poly.reduce((c, [x1, y1], i) => {
+  const [x2, y2] = poly[(i + 1) % poly.length];
+  return (y1 > y) !== (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 ? !c : c;
+}, false);
 function png(size) {
-  const raw = Buffer.alloc((size * 4 + 1) * size);
-  const [ax, ay, bx, by, cx, cy] = [0.38, 0.27, 0.38, 0.73, 0.76, 0.5].map((v) => v * size);
+  const raw = Buffer.alloc((size * 4 + 1) * size), SS = 4, scale = 24 / (size * 0.62), off = size * 0.19;   // SS: muestras por lado (bordes suaves)
   for (let y = 0; y < size; y++) {
-    raw[y * (size * 4 + 1)] = 0;
     for (let x = 0; x < size; x++) {
-      const d = (px, py, qx, qy) => (x - qx) * (py - qy) - (px - qx) * (y - qy);
-      const d1 = d(ax, ay, bx, by), d2 = d(bx, by, cx, cy), d3 = d(cx, cy, ax, ay);
-      const inside = !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
-      const o = y * (size * 4 + 1) + 1 + x * 4;
-      const [r, g, b] = inside ? [255, 255, 255] : [0x91, 0x46, 0xff];
-      raw[o] = r; raw[o + 1] = g; raw[o + 2] = b; raw[o + 3] = 255;
+      let hit = 0;
+      for (let s = 0; s < SS * SS; s++) {
+        const px = (x + (s % SS + 0.5) / SS - off) * scale, py = (y + (Math.floor(s / SS) + 0.5) / SS - off) * scale;
+        if ((inPoly(OUTER, px, py) && !inPoly(INNER, px, py)) || inPoly(PLAY, px, py)) hit++;
+      }
+      const a = hit / (SS * SS), o = y * (size * 4 + 1) + 1 + x * 4;
+      for (let k = 0; k < 3; k++) raw[o + k] = Math.round(BG[k] + (FG[k] - BG[k]) * a);
+      raw[o + 3] = 255;
     }
   }
   const ihdr = Buffer.alloc(13);

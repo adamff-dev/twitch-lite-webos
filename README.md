@@ -33,6 +33,7 @@ Twitch Lite lets you watch Twitch on an LG TV without the heavy official app, an
 
 **Your account (optional)**
 - Sign in by scanning a QR code with your phone: no typing on the remote. Then you get **Following**, your followed channels' videos, and channel points collected automatically while you watch (this uses Twitch's private API; see below).
+- **Follow or unfollow** a channel from the player or from the channel's page (this also uses the private API).
 - **Live alerts**: while you watch a video or a live stream, a small message with the channel's picture (and a short beep) tells you when another channel you follow goes live, and you can jump to it or dismiss it. It is on by default, you can turn it off, mute the beep or choose how often it checks in the settings, and it is built to cost almost nothing (see [Live alerts](#live-alerts)).
 
 **Light on purpose**
@@ -60,7 +61,7 @@ By default it signs in with the **Client ID of the Twitch TV app** (`app/js/conf
 
 > **Warning:** using the official client and the private API is not allowed by Twitch's terms and may stop working at any time or affect your account. It is your decision.
 
-Official alternative: register your own app at https://dev.twitch.tv/console (**Client Type: Public**, redirect `http://localhost`) and build with `TWITCH_CLIENT_ID=your_id npm run package`. Everything works the same **except the automatic channel points**.
+Official alternative: register your own app at https://dev.twitch.tv/console (**Client Type: Public**, redirect `http://localhost`) and build with `TWITCH_CLIENT_ID=your_id npm run package`. Everything works the same **except the automatic channel points and the Follow button**.
 
 Without signing in you can use Home, Categories and Search. Following and Videos require signing in.
 
@@ -113,7 +114,8 @@ Translations live in `app/locales/`. To add a language, copy `en.json`, translat
 **Player**
 
 All controls are buttons in the bottom panel. The panel hides itself after a few seconds (4 s by default) and stays visible while paused.
-The buttons are **◀ 10 s · Pause/Play · 10 s ▶** (VOD only), **Quality**, **Chat** and **Exit**.
+The buttons are **◀ 10 s · Pause/Play · 10 s ▶** (VOD only), **Follow/Unfollow** (when signed in with the default client; unfollowing asks you to press OK twice), **Quality**, **Chat** and **Exit**. On a live stream the viewer count, title and category refresh every minute.
+A channel's page also has the Follow button, in the top bar next to the channel name.
 
 | Key | Action |
 |---|---|
@@ -219,6 +221,7 @@ The app targets webOS 4 and later (Chromium 53), so the code avoids `async/await
 - `app/js/resume.js`: VOD resume position (local and, when available, from Twitch)
 - `app/js/notify.js`: live alerts for followed channels while the player is open
 - `app/js/unmute.js`: restores the audio of muted VOD segments (loads `hls.light.min.js` on demand)
+- `app/js/follow.js`: the Follow / Unfollow button (player and channel page)
 - `app/js/settings.js`: settings (Green button)
 - `app/js/credits.js`: credits screen (Settings > Credits), with the donation QR from `CONFIG.CREDITS` in `app/js/config.js`
 - `app/js/login.js`, `player.js`, `app.js`: sign-in screen, player, views and remote control

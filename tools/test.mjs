@@ -79,6 +79,10 @@ function net(o = {}) {
         return res([{ data: v.isVod ? { videoPlaybackAccessToken: { value: '{"v":1}', signature: 'sg' } } : { streamPlaybackAccessToken: { value: '{"l":1}', signature: 'sg' } } }]);
       }
       const q = j.query;
+      if (q.includes('self{follower')) return res({ data: { user: { id: 'u1', self: /acc[12]$/.test(h.Authorization || '') ? { follower: o.follows ? { followedAt: '2026-01-01T00:00:00Z' } : null } : null } } });
+      if (q.startsWith('mutation{followUser')) return res(o.followFail ? { errors: [{ message: 'failed integrity check' }], data: { followUser: null } } : { data: { followUser: { follow: { followedAt: 'x' }, error: null } } });
+      if (q.startsWith('mutation{unfollowUser')) return res({ data: { unfollowUser: { follow: null } } });
+      if (q.includes('{stream{viewersCount title')) return res({ data: { user: { stream: o.live ? { viewersCount: o.live.viewers, title: o.live.title, game: { displayName: 'Otro' } } : null } } });
       if (q.includes('user(login:') && q.includes('stream{id}')) return res({ data: { user: { id: 'chan-id', stream: { id: 'bcast-1' } } } });
       if (/^\{user\(login:"[^"]*"\)\{id\}\}$/.test(q)) return res({ data: { user: { id: '777' } } });
       if (q.includes('viewingHistory')) return res({ data: { video: { self: { viewingHistory: o.vpos ? { position: o.vpos, updatedAt: o.vposAt || '2030-01-01T00:00:00Z' } : null } } } });
@@ -2132,6 +2136,84 @@ function boot(o = {}) {
   t.key(t.K.back);
   t.key(406);                                                  // sin aviso ni reproductor: no pasa nada
   ok('aviso de directos: con el sonido apagado no se crea ningún audio');
+}
+
+/* ---------- 6d2) seguir canales y espectadores del directo ---------- */
+{
+  const TV = 'ue6666qo983tsx6so1t0vnawi233wa';
+  const session = { tauth: JSON.stringify({ access: 'acc1', refresh: 'r', userId: '42', login: 'demo_user', cid: TV }) };
+  const muts = (t) => t.N.calls.map((c) => String(c.opts.body || '')).filter((b) => b.includes('mutation{'));
+
+  let t = boot({ ls: session });
+  await t.until(() => t.cards().length === 6, 'inicio (seguir)');
+  t.key(t.K.ok);
+  await t.until(() => !t.$('bfollow').hidden, 'botón Seguir');
+  assert.equal(t.$('bfollow').textContent, 'Seguir');
+  t.goBtn('follow'); t.key(t.K.ok); t.key(t.K.ok);
+  await t.until(() => t.$('bfollow').textContent === 'Dejar de seguir', 'pasa a seguido');
+  assert.equal(muts(t).length, 1, 'dos OK rápidos: una sola petición');
+  assert.match(muts(t)[0], /followUser.*targetID:\\"u1\\"/);
+  assert.match(t.$('ptoast').textContent, /Ahora sigues a Chan1/);
+  t.key(t.K.ok);
+  assert.equal(muts(t).length, 1, 'dejar de seguir pide confirmación');
+  assert.match(t.$('ptoast').textContent, /otra vez/);
+  t.key(t.K.ok);
+  await t.until(() => t.$('bfollow').textContent === 'Seguir', 'deja de seguir');
+  assert.match(muts(t)[1], /unfollowUser/);
+  t.key(t.K.back);
+  assert.equal(t.$('bfollow').hidden, true);
+  ok('seguir y dejar de seguir (con confirmación) desde el reproductor');
+
+  t = boot({ ls: session, followFail: true });
+  await t.until(() => t.cards().length === 6, 'inicio (seguir, fallo)');
+  t.key(t.K.ok);
+  await t.until(() => !t.$('bfollow').hidden, 'botón Seguir (fallo)');
+  t.goBtn('follow'); t.key(t.K.ok);
+  await t.until(() => /integrity/.test(t.$('ptoast').textContent), 'aviso de fallo');
+  assert.equal(t.$('bfollow').textContent, 'Seguir', 'si Twitch lo rechaza el botón no cambia');
+  ok('seguir: si Twitch lo rechaza se avisa');
+
+  t = boot({ ls: session, follows: true });
+  await t.until(() => t.cards().length === 6, 'inicio (seguir, canal)');
+  t.focusTab('videos'); t.key(t.K.ok);
+  await t.until(() => t.cards().length === 2, 'canales seguidos');
+  const asked = () => t.N.calls.filter((c) => c.url.includes('channels/followed') && !c.url.includes('after=')).length, before = asked();
+  t.key(t.K.ok);
+  await t.until(() => !t.$('cfollow').hidden && t.cards().length === 3, 'vista del canal con botón');
+  assert.equal(t.$('cfollow').textContent, 'Dejar de seguir');
+  t.focusTab('videos');
+  for (let i = 0; i < 8 && t.focused().id !== 'cfollow'; i++) t.key(t.K.right);
+  assert.equal(t.focused().id, 'cfollow', 'se llega con las flechas');
+  t.key(t.K.ok); t.key(t.K.ok);
+  await t.until(() => t.$('cfollow').textContent === 'Seguir', 'deja de seguir desde el canal');
+  t.key(t.K.back);
+  assert.equal(t.focused().getAttribute('data-tab'), 'videos', 'el foco no se queda en el botón oculto');
+  await t.until(() => t.cards().length === 2, 'vuelve a la lista');
+  assert.equal(asked(), before + 1, 'la lista de canales seguidos se vuelve a pedir');
+  assert.equal(t.$('cfollow').hidden, true, 'fuera del canal no hay botón');
+  t.key(t.K.ok);
+  await t.until(() => !t.$('cfollow').hidden && t.cards().length === 3, 'canal otra vez');
+  t.focusTab('videos');
+  for (let i = 0; i < 8 && t.focused().id !== 'cfollow'; i++) t.key(t.K.right);
+  const n0 = asked();
+  t.key(t.K.ok); t.key(t.K.ok); t.key(t.K.back);
+  await t.until(() => asked() === n0 + 1 && t.cards().length === 2, 'Atrás antes de la respuesta: la lista se recarga al llegar');
+  ok('seguir desde la vista de un canal');
+
+  const live = { viewers: 111, title: 'Uno' };
+  let tick = null;
+  t = boot({ live, beforeScripts: (w) => { const si = w.setInterval; w.setInterval = (fn, ms) => { if (ms === 60000) tick = fn; return si.call(w, fn, ms); }; } });
+  await t.until(() => t.cards().length === 6, 'inicio (espectadores)');
+  t.key(t.K.ok);
+  await t.until(() => /Uno — 111 espectadores/.test(t.$('oinfo').textContent), 'espectadores al abrir');
+  assert.equal(t.$('bfollow').hidden, true, 'sin sesión no hay botón Seguir');
+  live.viewers = 222; live.title = 'Dos'; tick();
+  await t.until(() => /Dos — 222 espectadores/.test(t.$('oinfo').textContent), 'espectadores actualizados');
+  assert.match(t.$('oname').textContent, /Otro/);
+  t.key(t.K.back);
+  const calls = t.N.calls.length; tick();
+  assert.equal(t.N.calls.length, calls, 'con el reproductor cerrado no se pide nada');
+  ok('los espectadores, el título y la categoría del directo se actualizan');
 }
 
 /* ---------- 6e) ajustes: el panel no se sale de la pantalla (barra de desplazamiento visual) ---------- */
