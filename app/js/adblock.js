@@ -76,15 +76,24 @@
   function filterVariantPlaylist(text) {
     var lines = String(text).split(/\r?\n/);
     var flags = adFlags(text), out = [], removed = 0, kept = 0, lead = 0, fi = 0, i = 0, l;
+    // Los números de segmento son implícitos (MEDIA-SEQUENCE + posición). Quitar un anuncio que tiene emisión detrás
+    // renumeraría los segmentos siguientes, y volverían a cambiar de número en cuanto el anuncio quedase al principio de la
+    // lista: hls.js los tomaría por nuevos y los descargaría otra vez. Por eso ese anuncio se quita junto con todo lo que
+    // tiene delante (lo más antiguo de la lista), como uno inicial: la secuencia avanza y cada segmento conserva su número.
+    var cut = -1, liveAfter = false, j;
+    for (j = flags.length - 1; j >= 0; j--) {
+      if (!flags[j]) liveAfter = true;
+      else if (liveAfter) { cut = j; break; }
+    }
     while (i < lines.length) {
       l = lines[i];
       if (l.indexOf('#EXT-X-DATERANGE:') === 0 && /stitched-ad/i.test(l)) { i++; continue; }
       if (l.indexOf('#EXTINF:') === 0) {
-        var ad = !!flags[fi++];
+        var seg = fi++, ad = !!flags[seg];
         i++;
-        if (ad) {
+        if (ad || seg <= cut) {
           removed++;
-          if (!kept) lead++;                                           // anuncio al principio: la secuencia avanza
+          if (!kept) lead++;                                           // al principio: la secuencia avanza
           if (i < lines.length && lines[i].charAt(0) !== '#') i++;     // su URI
           continue;
         }
