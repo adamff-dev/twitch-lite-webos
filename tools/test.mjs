@@ -399,9 +399,30 @@ function boot(o = {}) {
   const AD = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-DATERANGE:ID="ad1",CLASS="twitch-stitched-ad",START-DATE="2026-11-02T10:00:00.000Z",DURATION=4.0\n' +
     '#EXTINF:2.000,live\nl1.ts\n#EXTINF:2.000,Amazon|123\na1.ts\n#EXTINF:2.000,Amazon|123\na2.ts\n#EXTINF:2.000,live\nl2.ts\n#EXT-X-TWITCH-PREFETCH:p1.ts\n';
   const cleaned = A.filterVariantPlaylist(AD);
-  assert.ok(cleaned.indexOf('l1.ts') >= 0 && cleaned.indexOf('l2.ts') >= 0, 'los segmentos de la emisión se conservan');
+  // número de cada segmento de una lista (MEDIA-SEQUENCE + posición)
+  const numbers = (pl) => {
+    const seq = +(/#EXT-X-MEDIA-SEQUENCE:(\d+)/.exec(pl) || [0, 0])[1];
+    return Object.fromEntries(pl.split('\n').filter((x) => x && x[0] !== '#').map((u, i) => [u, seq + i]));
+  };
+  assert.ok(cleaned.indexOf('l2.ts') >= 0, 'la emisión tras el anuncio se conserva');
   assert.ok(!/a1\.ts|a2\.ts|Amazon|stitched-ad|PREFETCH/.test(cleaned), 'sin anuncio, marca ni precarga');
-  assert.ok(cleaned.indexOf('#EXT-X-MEDIA-SEQUENCE:7') >= 0);
+  assert.deepEqual(numbers(cleaned), { 'l2.ts': 10 }, 'un anuncio con emisión detrás se quita con lo anterior: l2 conserva su número');
+  const tail = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:2.000,live\nl1.ts\n#EXTINF:2.000,Amazon|123\na1.ts\n';
+  assert.deepEqual(numbers(A.filterVariantPlaylist(tail)), { 'l1.ts': 7 }, 'un anuncio al final se quita sin tocar lo anterior');
+  // mientras un anuncio entra y sale de la ventana, ningún segmento cambia de número (hls.js lo tomaría por otro y lo
+  // descargaría de nuevo; en el simulador, el directo no volvía tras el anuncio)
+  {
+    const win = (seq, segs) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' +
+      segs.map((s) => '#EXTINF:2.000,' + (s[0] === 'a' ? 'Amazon|1' : 'live') + '\n' + s + '.ts\n').join('');
+    const seen = {};
+    for (const pl of [win(7, ['l1', 'l2', 'l3']), win(8, ['l2', 'l3', 'a1']), win(9, ['l3', 'a1', 'a2']),
+      win(9, ['l3', 'a1', 'a2', 'l4']), win(10, ['a1', 'a2', 'l4', 'l5']), win(11, ['a2', 'l4', 'l5']), win(12, ['l4', 'l5', 'l6'])]) {
+      for (const [u, sn] of Object.entries(numbers(A.filterVariantPlaylist(pl)))) {
+        if (u in seen) assert.equal(sn, seen[u], u + ' cambia de número entre refrescos');
+        seen[u] = sn;
+      }
+    }
+  }
   const clean = '#EXTM3U\n#EXTINF:2.000,live\nl1.ts\n#EXT-X-TWITCH-PREFETCH:p1.ts\n';
   assert.equal(A.filterVariantPlaylist(clean), clean, 'sin anuncios no se toca');
   const allAds = '#EXTM3U\n#EXTINF:2.000,Amazon|1\na1.ts\n#EXTINF:2.000,Amazon|1\na2.ts\n';
